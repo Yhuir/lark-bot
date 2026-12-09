@@ -55,7 +55,7 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 | 里程碑 | 状态 | 交接记录 |
 |---|---|---|
 | M0 | 已收口 | 七份规范定稿 |
-| M1 | 待执行 | — |
+| M1 | 已收口 | 实现提交 `e9c6609`、R1 定点修复 `72e211e`；`pnpm install --frozen-lockfile`、`pnpm typecheck && pnpm test`（9/9）、`pnpm build`、`pnpm db:generate` 与临时库 `pnpm db:migrate`（WAL + 5 表）全绿；独立 Review R1 发现 2 项契约缺口（移除 `SQLITE_DB_PATH` 别名、通用化 `level/generatedLevel` 列类型），修复后核验放行（免 R2）；未决项：无 |
 | M2 | 待执行 | — |
 | M3 | 待执行 | — |
 | M4 | 待执行 | — |
