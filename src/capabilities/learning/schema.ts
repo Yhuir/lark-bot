@@ -1,15 +1,13 @@
 import { sql } from "drizzle-orm";
 import { index, integer, real, sqliteTable, text, unique, uniqueIndex } from "drizzle-orm/sqlite-core";
 
-type EnglishLevel = "L1" | "L2" | "L3" | "L4";
-
 export const learningTracks = sqliteTable("learning_tracks", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   botId: text("bot_id").notNull(),
   chatId: text("chat_id").notNull(),
   openId: text("open_id").notNull(),
   topic: text("topic").notNull(),
-  level: text("level").$type<EnglishLevel>(),
+  level: text("level"),
   levelStartedAt: integer("level_started_at"),
   easeMode: integer("ease_mode").$type<0 | 1>().notNull().default(0),
   status: text("status", { enum: ["active", "completed", "archived"] }).notNull().default("active"),
@@ -35,7 +33,7 @@ export const learningEpisodes = sqliteTable("learning_episodes", {
   questionsJson: text("questions_json"),
   dueCardIdsJson: text("due_card_ids_json"),
   newKnowledgeItemsJson: text("new_knowledge_items_json"),
-  generatedLevel: text("generated_level").$type<EnglishLevel>(),
+  generatedLevel: text("generated_level"),
   audioFileKey: text("audio_file_key"),
   audioDurationMs: integer("audio_duration_ms"),
   cardMessageId: text("card_message_id"),

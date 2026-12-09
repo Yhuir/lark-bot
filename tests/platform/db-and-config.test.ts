@@ -23,10 +23,11 @@ const requiredEnv = {
   VOLC_TTS_ACCESS_TOKEN: "tts-test-token",
 };
 
-test("reports every missing credential by environment variable name", () => {
-  assert.throws(() => loadConfig({}), (error: unknown) => {
+test("reports missing credentials and invalid database paths together by variable name", () => {
+  assert.throws(() => loadConfig({ DATABASE_PATH: "  " }), (error: unknown) => {
     assert.ok(error instanceof Error);
     for (const key of Object.keys(requiredEnv)) assert.match(error.message, new RegExp(key));
+    assert.match(error.message, /DATABASE_PATH/);
     return true;
   });
   assert.throws(() => loadConfig({ ...requiredEnv, OMNI_API_KEY: "  " }), /OMNI_API_KEY/);
@@ -45,18 +46,17 @@ test("allows only a single daily cron at a concrete minute and hour", () => {
 
 test("resolves the database path without requiring service credentials", () => {
   assert.deepEqual(loadDbConfig({}), { dbPath: "./data/lark-bot.db" });
-  assert.equal(loadDbConfig({ DATABASE_PATH: "configured.db" }).dbPath, "configured.db");
-  const env = { DATABASE_PATH: "from-env-file.db", SQLITE_DB_PATH: "explicit.db" };
-  assert.equal(loadDbConfig(env).dbPath, "explicit.db");
-  assert.equal(loadConfig({ ...requiredEnv, ...env }).dbPath, "explicit.db");
-  assert.throws(() => loadDbConfig({ SQLITE_DB_PATH: "  " }), /SQLITE_DB_PATH/);
+  assert.equal(loadConfig(requiredEnv).dbPath, "./data/lark-bot.db");
+  const env = { DATABASE_PATH: "configured.db" };
+  assert.equal(loadDbConfig(env).dbPath, "configured.db");
+  assert.equal(loadConfig({ ...requiredEnv, ...env }).dbPath, "configured.db");
   assert.throws(() => loadDbConfig({ DATABASE_PATH: "invalid\0.db" }), /DATABASE_PATH/);
 });
 
 function withFileDb(check: (db: AppDb) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "lark-bot-db-"));
   try {
-    const { dbPath } = loadDbConfig({ SQLITE_DB_PATH: join(dir, "nested", "test.db") });
+    const { dbPath } = loadDbConfig({ DATABASE_PATH: join(dir, "nested", "test.db") });
     const db = openDb(dbPath);
     try {
       runMigrations(db);
@@ -87,6 +87,19 @@ test("opens a real file in WAL mode and applies the single five-table migration 
       "learning_episodes", "learning_fsrs_cards", "learning_submissions", "learning_tracks", "processed_events",
     ]);
     assert.deepEqual(sqlite.prepare('SELECT count(*) AS total FROM "__drizzle_migrations"').get(), { total: 1 });
+  });
+});
+
+test("stores strategy-defined levels on tracks and episodes", () => {
+  withFileDb((db) => {
+    const track = db.insert(learningTracks).values({
+      botId: "japanese", chatId: "chat", openId: "open", topic: "topic", level: "N5", createdAt: 1, updatedAt: 1,
+    }).returning().get();
+    const episode = db.insert(learningEpisodes).values({
+      trackId: track.id, botId: track.botId, orderIndex: 1, title: "title", focusSummary: "summary", generatedLevel: "N5",
+    }).returning().get();
+    assert.equal(track.level, "N5");
+    assert.equal(episode.generatedLevel, "N5");
   });
 });
 

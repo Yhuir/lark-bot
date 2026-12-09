@@ -7,12 +7,8 @@ const databasePath = z.string().refine(
   "Expected a non-empty SQLite path without NUL characters",
 );
 const databaseSchema = z.object({
-  // DATABASE_PATH is documented in .env.example. SQLITE_DB_PATH overrides it for explicit runs.
   DATABASE_PATH: databasePath.default("./data/lark-bot.db"),
-  SQLITE_DB_PATH: databasePath.optional(),
-}).transform(({ DATABASE_PATH, SQLITE_DB_PATH }) => ({
-  dbPath: SQLITE_DB_PATH ?? DATABASE_PATH,
-}));
+});
 
 const nonBlank = z.string().trim().min(1);
 const httpUrl = z.url({ protocol: /^https?$/ });
@@ -20,7 +16,7 @@ const dailyCron = z.string().regex(
   /^[0-5]?\d[ \t]+(?:[01]?\d|2[0-3])[ \t]+\*[ \t]+\*[ \t]+\*$/,
   "Expected a daily cron expression M H * * * (minute 0–59, hour 0–23)",
 );
-const appSchema = z.object({
+const appSchema = databaseSchema.extend({
   NODE_ENV: z.enum(["production", "development", "test"]).default("production"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
   CRON_PUSH: dailyCron.default("0 8 * * *"),
@@ -47,13 +43,13 @@ function readEnv(): NodeJS.ProcessEnv {
 }
 
 export function loadDbConfig(env: NodeJS.ProcessEnv = readEnv()) {
-  return databaseSchema.parse(env);
+  return { dbPath: databaseSchema.parse(env).DATABASE_PATH };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = readEnv()) {
   const app = appSchema.parse(env);
   return {
-    ...loadDbConfig(env),
+    dbPath: app.DATABASE_PATH,
     nodeEnv: app.NODE_ENV,
     logLevel: app.LOG_LEVEL,
     cronPush: app.CRON_PUSH,
