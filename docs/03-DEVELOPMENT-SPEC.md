@@ -1,7 +1,7 @@
 # 开发细节与接口契约文档
 
-> **文档版本**：v1.1  
-> **定位**：工程实现权威蓝图。所有模块路径、TypeScript 接口、数据库表结构、飞书 SDK 调用与 Card 2.0 报文、火山豆包分段 TTS、DeepSeek / Qwen-Omni 协议边界与核心算法均以本文档为准。
+> **文档版本**：v1.2
+> **定位**：M0 实施前工程契约。所有模块路径、TypeScript 接口、数据库表结构、飞书 SDK 调用与 Card 2.0 报文、火山豆包分段 TTS、DeepSeek / Qwen-Omni 协议边界与核心算法均以本文档为准。
 
 ---
 
@@ -33,7 +33,7 @@ lark-bot/
 │   │   └── ai/
 │   │       ├── types.ts                 # AiClient / PromptSpec / VoiceConfig 接口定义
 │   │       ├── llm.ts                   # DeepSeek (json_object) + 阿里云百炼 Qwen-Omni (stream=true)
-│   │       ├── tts.ts                   # 火山引擎豆包 TTS（V1 唯一实现：≤240 字按句切分合成）
+│   │       ├── tts.ts                   # 火山引擎豆包 TTS（V1 唯一实现：按 Unicode 码点和 UTF-8 字节分段）
 │   │       └── audio.ts                 # FFmpeg 分段 concat 转 16kHz OPUS / OPUS 转 16kHz WAV / finally 清理
 │   ├── capabilities/                    # 【Layer 2】可复用领域能力包
 │   │   └── learning/
@@ -53,10 +53,11 @@ lark-bot/
 │       └── english/
 │           ├── levels.ts                # L1~L4 能力配置表 + 近 7 次滑窗升档与 ease_mode 迟滞降压纯函数
 │           ├── prompts.ts               # 英语大纲、分级短文/词块、原生音频纠音与追问 Prompt
-│           ├── schemas.ts               # 英语输出 Zod v4 Schema（3 维打分 + 原句/地道改写对比）
+│           ├── schemas.ts               # 英语输出 Zod v4 Schema（按音频有无约束发音分）
 │           ├── strategy.ts              # EnglishStrategy 实现
 │           └── index.ts                 # 导出 englishBotPlugin
 ├── tests/
+│   ├── architecture.test.ts           # 三层依赖、异常捕获与 Zod 调用位置
 │   ├── platform/
 │   │   ├── db-and-config.test.ts        # 配置边界校验、SQLite WAL、部分唯一索引与幂等表测试
 │   │   ├── audio-and-ai.test.ts         # 真实 FFmpeg 分段拼接 OPUS/WAV 往返、TTS 按句分段、JSON 解析重试单测
@@ -69,12 +70,15 @@ lark-bot/
 │       └── english.test.ts              # 英语 L1~L4 迟滞降压/升档规则与引擎集成测试
 ├── drizzle.config.ts
 ├── tsconfig.json
+├── tsconfig.build.json
 ├── package.json
+├── pnpm-lock.yaml
 └── .env.example
 ```
 
 ### 1.1 `package.json` 关键配置硬约束
-- 启用原生 ESM：`"type": "module"`。
+- 启用原生 ESM（`"type": "module"`）。Node.js 22+ LTS，`packageManager` 固定为 pnpm 10 的具体补丁版本（`pnpm@10.x` 为系列约束），提交 `pnpm-lock.yaml`。
+- `"ts-fsrs": "^5.2.0"`，保留 Node 22 兼容性。
 - 明确使用 **Zod v4**（`"zod": "^4.0.0"`），直接使用内置 `z.toJSONSchema()`，**禁止额外安装 `zod-to-json-schema`**。
 - 针对 `pnpm` v10 默认拦截原生 C++ 扩展编译，**必须**声明允许 `better-sqlite3` 构建：
   ```json
@@ -82,6 +86,13 @@ lark-bot/
     "onlyBuiltDependencies": ["better-sqlite3"]
   }
   ```
+
+### 1.2 类型检查、构建与迁移
+
+- 使用 `node:test` 与 `tsx` 执行 TypeScript 测试，`pnpm test` 一次运行 `tests/` 全部测试，无外部 API 网络依赖。
+- `tsconfig.json` 包含 `src`、`tests`、`scripts`，供 `pnpm typecheck` 使用。 `tsconfig.build.json` 继承其基础设置，用 `rootDir: "src"`、`outDir: "dist"`、`include: ["src/**/*"]` 限定生产编译，并启用输出。 `pnpm build` 调用 `tsc -p tsconfig.build.json`，M6 验证入口为 `dist/main.js`。
+- `drizzle.config.ts` 使用 `dialect: 'sqlite'`、`schema: ['./src/platform/db.ts', './src/capabilities/learning/schema.ts']`、`out: './drizzle'`。Schema 变更通过 Drizzle Kit 生成并提交迁移文件。
+- `platform/db.ts` 接受注入的路径，打开文件库前自动创建父目录。它通过 `drizzle-orm/better-sqlite3/migrator` 导出 `runMigrations()`。生产入口、`pnpm db:migrate` 与单测都调用同一执行器和 `drizzle/` 迁移源。CLI 命令通过 `src/config.ts` 取路径后注入；平台层持有连接和 `processed_events`，不导入学习表定义。
 
 ---
 
@@ -91,6 +102,7 @@ lark-bot/
 
 ```ts
 import type { Logger } from 'pino';
+import type { z } from 'zod';
 import type { AppDb } from './db.js';
 import type { AiClient } from './ai/types.js';
 
@@ -115,13 +127,12 @@ export type InboundMessage =
       readonly receivedAt: Date;
     };
 
-export interface CardAction {
+export interface CardAction<TCardAction = unknown> {
   readonly eventId: string;
   readonly messageId: string;
   readonly chatId: string;
   readonly openId: string;
-  /** 飞书卡片 button.value 透传的原始对象（由各插件在边界用 Zod 校验） */
-  readonly value: unknown;
+  readonly value: TCardAction; // feishu/client.ts 解析后的回传值
 }
 
 export interface CardActionResponse {
@@ -134,17 +145,16 @@ export interface CardActionResponse {
 
 export interface CronTaskSpec {
   readonly name: string;
-  readonly cron: string;      // 例如 "55 7 * * *" 或 "*/15 * * * *"
-  readonly timezone?: string; // 默认 "Asia/Shanghai"
+  readonly cron: string;      // 例如 "0 8 * * *" 或 "*/15 * * * *"，时区为 Asia/Shanghai
   readonly run: (ctx: PlatformContext) => Promise<void>;
 }
 
 export interface FeishuMessenger {
   sendText(chatId: string, text: string): Promise<string>; // 返回 message_id
-  sendCard(chatId: string, card: Record<string, unknown>): Promise<string>;
+  sendCard(chatId: string, card: Record<string, unknown>, uuid?: string): Promise<string>;
   patchCard(messageId: string, card: Record<string, unknown>): Promise<void>;
   uploadOpus(opusPath: string, fileName: string, durationMs: number): Promise<string>; // 返回 file_key
-  downloadMessageAudio(messageId: string, fileKey: string): Promise<string>; // 返回临时 OPUS 路径
+  downloadMessageAudio(messageId: string, fileKey: string, workDir: string): Promise<string>; // 返回临时 OPUS 路径
 }
 
 export interface PlatformContext {
@@ -160,16 +170,19 @@ export interface PlatformContext {
   runInBackground(taskName: string, fn: () => Promise<void>, failureChatId?: string): void;
 }
 
-export interface FeishuBotPlugin {
+export interface FeishuBotPlugin<TCardAction = unknown> {
   readonly id: string;
   readonly appId: string;
   readonly appSecret: string;
   readonly schedules?: readonly CronTaskSpec[];
+  readonly cardActionSchema?: z.ZodType<TCardAction>;
   onReady?(ctx: PlatformContext): Promise<void>; // 启动后可用于触发一次幂等补跑检查
   onMessage(ctx: PlatformContext, msg: InboundMessage): Promise<void>;
-  onCardAction?(ctx: PlatformContext, action: CardAction): Promise<CardActionResponse>;
+  onCardAction?(ctx: PlatformContext, action: CardAction<TCardAction>): Promise<CardActionResponse>;
 }
 ```
+
+平台注册与适配器构造保持插件的 `TCardAction` 泛型绑定，异构 Bot 的运行集合存放已绑定生命周期和分发入口，每个插件的 Schema 与处理器保持同一个类型。
 
 ### 2.2 Layer 1：`src/platform/ai/types.ts`
 
@@ -187,39 +200,35 @@ export interface VoiceConfig {
   readonly speedRatio: number; // 0.80 ~ 1.20（如英语 L1=0.85, L2=0.95, L3/L4=1.0）
 }
 
-export interface TtsProvider {
-  /** 将任意长度文本按句分段合成，直接拼接输出为飞书 16kHz 单声道 OPUS 临时文件与毫秒时长 */
-  synthesizeToOpus(
-    text: string,
-    voice: VoiceConfig,
-  ): Promise<{ opusPath: string; durationMs: number }>;
-}
+export type AudioReviewPart =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'audio'; readonly wavPath: string };
 
 export interface AiClient {
+  withTempWorkDir<T>(fn: (workDir: string) => Promise<T>): Promise<T>;
+
   /** 纯文本结构化输出（路由至 DeepSeek，response_format: json_object + z.toJSONSchema 注入） */
-  generateStructured<T extends z.ZodTypeAny>(
-    prompt: PromptSpec,
-    schema: T,
-  ): Promise<z.infer<T>>;
+  generateStructured<T>(prompt: PromptSpec, schema: z.ZodType<T>): Promise<T>;
 
   /** 纯文本自由问答（用于 /ask 临时追问） */
   generateText(prompt: PromptSpec): Promise<string>;
 
   /** 原生多模态音频理解 + 结构化输出（路由至阿里云百炼 Qwen-Omni，强制 stream=true） */
-  evaluateAudio<T extends z.ZodTypeAny>(
+  evaluateAudio<T>(
     prompt: PromptSpec,
-    wavPaths: readonly string[],
-    schema: T,
-  ): Promise<z.infer<T>>;
+    parts: readonly AudioReviewPart[],
+    schema: z.ZodType<T>,
+  ): Promise<T>;
 
   /** 火山豆包分段合成 + FFmpeg 无缝拼接为飞书 OPUS */
   synthesizeFeishuOpus(
     text: string,
     voice: VoiceConfig,
+    workDir: string,
   ): Promise<{ opusPath: string; durationMs: number }>;
 
   /** 将飞书下载的 OPUS 转为 Qwen-Omni 所需的 16kHz 单声道 PCM WAV */
-  convertOpusToWav(opusPath: string): Promise<string>;
+  convertOpusToWav(opusPath: string, workDir: string): Promise<string>;
 }
 ```
 
@@ -242,7 +251,7 @@ export interface GeneratedEpisodePayload {
   readonly displayTranscript: string;     // 用于展示/折叠区的精读原文（含翻译或核心词块）
   readonly summary: string;               // 100~150 字摘要，供后续剧集承接上下文
   readonly questions: readonly [string, string, string]; // 固定三问
-  readonly newKnowledgeItems: readonly {  // 本集新增入库 FSRS 的知识点/词块
+  readonly newKnowledgeItems: readonly {  // 暂存于 ready，复盘完成后入 FSRS
     readonly key: string;
     readonly prompt: string;
     readonly reference: string;
@@ -252,10 +261,10 @@ export interface GeneratedEpisodePayload {
 export interface ReviewGradeResult {
   readonly rating: 1 | 2 | 3 | 4;         // 映射 ts-fsrs Rating: Again/Hard/Good/Easy
   readonly overallScore: number;          // 1.0 ~ 4.0（用于统计与英语滑动窗口）
-  readonly dimensions?: {                 // 英语专属 3 维度分
+  readonly dimensions?: {                 // 英语必有维度，历史可省略
     readonly comprehension: 1 | 2 | 3 | 4;
     readonly grammar: 1 | 2 | 3 | 4;
-    readonly pronunciation: 1 | 2 | 3 | 4;
+    readonly pronunciation: 1 | 2 | 3 | 4 | null;
   };
   readonly highlights: readonly string[];
   readonly gapsAndCorrections: readonly string[]; // 英语格式："原句 -> 更地道说法（原因）"
@@ -279,35 +288,36 @@ export interface LevelProgressDecision {
 }
 
 export interface LearningStrategy {
-  readonly botId: 'history' | 'english' | string;
+  readonly botId: string;
   readonly displayName: string;
   readonly defaultTopic: string;
   readonly defaultLevel: string | null;       // 历史为 null，英语为 "L1"
+  readonly dueCardLimit: number;
   readonly hideTranscriptByDefault: boolean;  // 历史 false，英语 true（Card 2.0 collapsible_panel）
 
   getVoiceConfig(track: LearningTrack): VoiceConfig;
 
   buildOutlinePrompt(topic: string, level: string | null): PromptSpec;
-  outlineSchema: z.ZodType<readonly GeneratedOutlineItem[]>;
+  readonly outlineSchema: z.ZodType<{ readonly items: readonly GeneratedOutlineItem[] }>;
 
   buildEpisodePrompt(input: {
     track: LearningTrack;
     episode: LearningEpisode;
     isLastEpisodeInTrack: boolean;
+    previousOutlineFocus: string | null;     // 上一大纲项核心事件，首集为 null
     recentSummaries: readonly string[];       // 前 2 集摘要
     dueCards: readonly LearningFsrsCard[];
     previousRemediationNote: string | null;
   }): PromptSpec;
-  episodeSchema: z.ZodType<GeneratedEpisodePayload>;
+  readonly episodeSchema: z.ZodType<GeneratedEpisodePayload>;
 
   buildReviewPrompt(input: {
     track: LearningTrack;
     episode: LearningEpisode;
     dueCardsUsed: readonly LearningFsrsCard[];
-    textAnswers: readonly string[];
     audioCount: number;
   }): PromptSpec;
-  reviewSchema: z.ZodType<ReviewGradeResult>;
+  getReviewSchema(hasAudio: boolean): z.ZodType<ReviewGradeResult>;
 
   buildAskPrompt(input: {
     track: LearningTrack;
@@ -320,18 +330,22 @@ export interface LearningStrategy {
     currentLevel: string;
     currentEaseMode: boolean;                 // 必须传入当前降压态以实现迟滞退出
     recentScores: readonly number[];          // 最近最多 7 次有效复盘 overallScore（最新在前）
-    lapseRate14d: number;                     // 近 14 天 FSRS 遗忘率 (0~1)
+    lapseRate14d: number | null;              // 旧卡样本不足 3 条时为 null
   }): LevelProgressDecision;
 }
 ```
 
+策略以纯数据方式声明每集到期抽卡上限（历史 1、英语 2）。引擎按同一 Bot 取卡并传入 Prompt。批改 Prompt 生成任务指令。纯文字批次将作答按快照顺序追加在 `prompt.user`，含音频批次以有序部件单次提交作答。
+
 ---
 
-## 3. 数据库设计（SQLite WAL + Drizzle ORM，共 5 张表）
+## 3. 数据库设计（SQLite WAL + Drizzle ORM，共 5 张应用表）
+
+Drizzle 自带的 `__drizzle_migrations` 不计入应用表数量。
 
 ### 3.1 SQLite 连接初始化 PRAGMA（`src/platform/db.ts`）
 
-打开 `DATABASE_PATH` 时**必须**立即执行以下 PRAGMA：
+打开文件数据库时执行以下 PRAGMA。内存库用于状态机测试，WAL 模式在临时文件库断言。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -344,11 +358,11 @@ PRAGMA temp_store = MEMORY;
 ### 3.2 表结构全览（零审计表、零死字段）
 
 #### 表 1：`processed_events`（Layer 1 公共幂等表）
-防止飞书 WebSocket 断线重连导致重复接收同一消息或卡片点击事件。
+防止飞书 WebSocket 重投同一条消息。卡片点击走领域状态判定。
 
 | 字段名 | SQLite 类型 | 约束 | 说明 |
 |---|---|---|---|
-| `event_id` | `TEXT` | `PRIMARY KEY` | 飞书事件 `event_id`（或 `botId:message_id`） |
+| `event_id` | `TEXT` | `PRIMARY KEY` | `${botId}:msg:${messageId}` |
 | `bot_id` | `TEXT` | `NOT NULL` | 所属 Bot ID |
 | `processed_at` | `INTEGER` | `NOT NULL` | Unix 毫秒时间戳 |
 
@@ -364,8 +378,9 @@ PRAGMA temp_store = MEMORY;
 | `open_id` | `TEXT` | `NOT NULL` | 飞书用户 `open_id` |
 | `topic` | `TEXT` | `NOT NULL` | 当前主题，如 `安史之乱` / `日常生活恢复` |
 | `level` | `TEXT` | `NULL` | 英语档位 `L1` / `L2` / `L3` / `L4`，历史为 `NULL` |
+| `level_started_at` | `INTEGER` | `NULL` | 英语当前连续档位周期的起点（ms），同档换专题继承，历史为 NULL |
 | `ease_mode` | `INTEGER` | `NOT NULL DEFAULT 0` | 英语自动降压标志（`0` 正常 / `1` 降压） |
-| `status` | `TEXT` | `NOT NULL DEFAULT 'active'` | `active` / `archived` |
+| `status` | `TEXT` | `NOT NULL DEFAULT 'active'` | `active` / `completed` / `archived` |
 | `last_daily_push_date` | `TEXT` | `NULL` | 最近一次完成每日自动推送的自然日（`YYYY-MM-DD`, `Asia/Shanghai`），用于休眠补跑与单日最多推一次幂等 |
 | `created_at` | `INTEGER` | `NOT NULL` | 创建时间戳（ms） |
 | `updated_at` | `INTEGER` | `NOT NULL` | 更新时间戳（ms） |
@@ -388,6 +403,8 @@ PRAGMA temp_store = MEMORY;
 | `summary` | `TEXT` | `NULL` | 供后续剧集承接的摘要 |
 | `questions_json` | `TEXT` | `NULL` | JSON 字符串：`[q1, q2, q3]` |
 | `due_card_ids_json` | `TEXT` | `NULL` | JSON 字符串：本集 Q3/Step3 抽查的 `fsrs_card.id[]` |
+| `new_knowledge_items_json` | `TEXT` | `NULL` | 剧集置为 `ready` 时写入 `newKnowledgeItems`，复盘完成时纳入 FSRS |
+| `generated_level` | `TEXT` | `NULL` | `ready` 保存的英语生成档位，历史为 NULL |
 | `audio_file_key` | `TEXT` | `NULL` | 飞书上传后返回的 `file_key` |
 | `audio_duration_ms` | `INTEGER` | `NULL` | 精确毫秒时长 |
 | `card_message_id` | `TEXT` | `NULL` | 飞书推送的剧集卡片 `message_id` |
@@ -435,10 +452,10 @@ PRAGMA temp_store = MEMORY;
 | `elapsed_days` | `INTEGER` | `NOT NULL DEFAULT 0` | FSRS `elapsed_days` |
 | `scheduled_days` | `INTEGER` | `NOT NULL DEFAULT 0` | FSRS `scheduled_days` |
 | `reps` | `INTEGER` | `NOT NULL DEFAULT 0` | 复习次数 |
-| `lapses` | `INTEGER` | `NOT NULL DEFAULT 0` | 遗忘次数（`Again` 次数） |
+| `lapses` | `INTEGER` | `NOT NULL DEFAULT 0` | FSRS 返回的卡片遗忘计数 |
 | `state` | `INTEGER` | `NOT NULL DEFAULT 0` | FSRS `State` 枚举（`0=New, 1=Learning, 2=Review, 3=Relearning`） |
-| `last_review_at` | `INTEGER` | `NULL` | 上次复习时间戳（ms），用于计算英语近 14 天遗忘率 |
-| `last_rating` | `INTEGER` | `NULL` | 上次评分 `1..4` |
+| `last_review_at` | `INTEGER` | `NULL` | FSRS `last_review`（ms） |
+| `learning_steps` | `INTEGER` | `NOT NULL DEFAULT 0` | `ts-fsrs` v5 的当前学习步数 |
 
 *约束与索引*：
 - `UNIQUE(bot_id, card_key)`
@@ -446,238 +463,179 @@ PRAGMA temp_store = MEMORY;
 
 ---
 
-## 4. 外部协议与硬约束实操手册（防踩坑权威规范）
+## 4. 外部协议
 
-### 4.1 飞书官方 SDK 精确调用签名与卡片回调协议
+### 4.1 飞书 SDK 与 Card JSON 2.0
 
-1. **多 Bot 长连接与事件/卡片回调注册（`src/platform/feishu/client.ts`）**：
-   每个 `FeishuBotPlugin` 独立实例化一对 `Lark.Client` 与 `Lark.WSClient`（单进程原生共存）：
+#### 4.1.1 长连接与入站
+
+每个插件创建自己的 `Lark.Client`（`AppType.SelfBuild`、`Domain.Feishu`）与 `Lark.WSClient`，向 `new Lark.EventDispatcher({}).register(...)` 注册 `im.message.receive_v1` 和 `card.action.trigger`，以 `await wsClient.start({ eventDispatcher })` 启动。SDK 回调接收展开的事件数据。
+
+- **消息**。仅处理 `data.message.chat_type === 'p2p'` 的人类用户文本及语音。取 `data.sender.sender_id.open_id` 与 `data.message` 的聊天及消息 ID，解析消息 JSON `content` 中的文字或语音元数据。若该 Bot 任一轨道已有绑定，学习引擎比对 `openId/chatId`，对其他来信记录 `WARN` 后忽略。首次绑定与之后换专题共用同一位用户的绑定。首条有效命令为 `/topic` 时直接初始化指定专题，其他首次有效消息初始化默认专题。
+- **去重**。键为 `${botId}:msg:${messageId}`。分发前查询 `processed_events` 并挡住同键在途重入。学习处理器有业务写库时，在同一事务内写入该键（典型如保存作答或新建专题）；无业务写库时，在处理器成功处理或接收任务后记账。写库尚未成功且处理抛错时保留重投机会。背景命令部分完成时以业务状态恢复，例如 `/now` 复用 `ready`。
+- **回调**。取 `data.operator.open_id`、`data.context.open_chat_id`、`data.context.open_message_id`、`data.action.value`。网关使用插件注入的 `cardActionSchema` 安全解析，对非法负载记录 `WARN` 并返回错误 Toast。学习引擎只接收强类型动作，校验 Bot、轨道及目标剧集的归属和有效状态。回调不写入 `processed_events`，旧卡或重复操作均返回明确 Toast。已完成剧集的提交按钮允许恢复反馈，见 §5.3。
+- **回包**。3 秒内返回响应。`resp.card` 存在时，返回 `{ toast: resp.toast, card: { type: 'raw', data: resp.card } }`；否则仅返回 Toast 或空响应。LLM、TTS 与长耗时工作由 `ctx.runInBackground` 执行。 [回调接收方式](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)
+
+#### 4.1.2 文件与消息 SDK 调用
+
+- 下载用 `client.im.messageResource.get({ path: { message_id: messageId, file_key: fileKey }, params: { type: 'file' } })`，再 `await resp.writeFile(opusPath)`。路径位于调用方传入的 `workDir`，同批消息的文件名互异。读取响应流一次。
+- 上传用 `client.im.file.create({ data: { file_type: 'opus', file_name: fileName, duration: durationMs, file: await fs.readFile(opusPath) } })`，成功后取得 `res.data.file_key`。上传和发卡使用同一个 Bot 的 AppID，`duration` 为正整数毫秒。
+- 发卡用 `client.im.message.create`，`params.receive_id_type = 'chat_id'`，`data` 包含 `receive_id: chatId`、`msg_type: 'interactive'`、`content: JSON.stringify(card)` 和可选的 `uuid`。成功响应提供 `message_id`。每日自动发送使用确定性 `${botId}-daily-${todayStr}-${kind}-${id}`，其中 `kind` 为 `episode`、`reminder`、`complete`，前两者用剧集 ID，完结用轨道 ID。相同请求在飞书侧有 1 小时防重窗口，应用跨窗口的成功记录使用数据库。 [发送消息 API](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US)
+
+#### 4.1.3 音频卡、盲听折叠与回传
+
+以下 JSON 的 `42`、`file_v3_example` 和 `96000` 分别换成实际剧集 ID、`fileKey` 和 `durationMs`。`audio_id` 采用 `ep_audio_${episodeId}`，首字符为字母且在同卡内唯一。本项目的音频元素必须包含 `audio_id` 及正整数毫秒 `duration`。英语原文用客户端原生 `collapsible_panel`，`expanded: false`，展开由客户端处理。
+
+```json
+{
+  "schema": "2.0",
+  "config": { "update_multi": true, "enable_forward": false },
+  "body": {
+    "elements": [
+      {
+        "tag": "audio",
+        "audio_id": "ep_audio_42",
+        "file_key": "file_v3_example",
+        "duration": 96000,
+        "show_time": true
+      },
+      {
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "提交批改" },
+        "type": "primary",
+        "behaviors": [
+          { "type": "callback", "value": { "action": "submit_review", "episodeId": 42 } }
+        ]
+      }
+    ]
+  }
+}
+```
+
+按钮通过 `behaviors[].value` 发送对象，网关从 `data.action.value` 取出。学习插件的判别联合形状如下，使用整数正 ID。 [飞书卡片交互](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions)
+
+```ts
+const LearningCardActionSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('submit_review'), episodeId: z.number().int().positive() }),
+  z.object({ action: z.literal('skip_episode'), episodeId: z.number().int().positive() }),
+  z.object({
+    action: z.literal('confirm_level_up'),
+    trackId: z.number().int().positive(),
+    targetLevel: z.enum(['L2', 'L3', 'L4']),
+  }),
+]);
+```
+
+### 4.2 火山豆包 TTS 与 FFmpeg
+
+1. `splitTextIntoTtsChunks(text, maxChars = 240)` 用两项上限判断单段：Unicode 码点数 ≤ `maxChars` 且 `Buffer.byteLength(chunk, 'utf8') <= 900`，保持在接口的 1024 UTF-8 字节以内。先按句末标点与换行分段、贪心合并相邻短段；过长单句按逗号、顿号、空格二次切分并合并；仍超限的连续串用 `Array.from` 按码点硬切。各级合并同时满足两项上限并保留原文顺序。
+2. `POST https://openspeech.bytedance.com/api/v1/tts`。请求头为 `Authorization: Bearer;${token}`（分号后无空格）与 `Content-Type: application/json`。`token`、`appId`、`cluster` 从装配入口注入。Body 如下。 [豆包语音 HTTP 非流式协议](https://docs.volcengine.com/docs/doubao-voice/http-interface-one-time-composition-non-streaming?lang=zh)
+
    ```ts
-   const client = new Lark.Client({ appId, appSecret, appType: Lark.AppType.SelfBuild, domain: Lark.Domain.Feishu });
-   const wsClient = new Lark.WSClient({ appId, appSecret, loggerLevel: Lark.LoggerLevel.warn });
-
-   const eventDispatcher = new Lark.EventDispatcher({}).register({
-     'im.message.receive_v1': async (data) => { /* 幂等写入 processed_events 后解析 text/audio 分发至 plugin.onMessage */ },
-     'card.action.trigger': async (data) => {
-       // 必须在 ≤ 3 秒内返回 CardActionResponse！
-       return plugin.onCardAction ? await plugin.onCardAction(ctx, normalizeCardAction(data)) : {};
-     },
-   });
-
-   await wsClient.start({ eventDispatcher });
+   {
+     app: { appid: appId, token, cluster },
+     user: { uid: 'lark-bot' },
+     audio: { voice_type: voice.voiceType, encoding: 'mp3', speed_ratio: voice.speedRatio },
+     request: { reqid: randomUUID(), text: chunk, text_type: 'plain', operation: 'query' },
+   }
    ```
 
-2. **音频上传与下载精确 SDK 签名（`src/platform/feishu/media.ts`）**：
-   - **下载用户语音**：调用 `client.im.messageResource.get({ path: { message_id: messageId, file_key: fileKey }, params: { type: 'file' } })`，直接执行 `await resp.writeFile(tmpOpusPath)`（切勿重复读取 `getReadableStream()`，该流仅能消费一次）。
-   - **上传 TTS 音频**：由**同一个 Bot 的 `client`** 调用 `client.im.file.create({ data: { file_type: 'opus', file_name: fileName, duration: durationMs, file: await fs.readFile(opusPath) } })`，从 `res.data.file_key` 取值。
+   判定 HTTP 200、`code === 3000` 和非空 Base64 音频数据才写入 `seg-0.mp3` 等分段文件。失败抛出外部协议错误。
 
-3. **Card JSON 2.0 音频卡片与按钮回调全集（`src/capabilities/learning/cards.ts`）**：
-   - **硬性前置条件**：包含 `{"tag": "audio", "file_key": "...", "show_time": true}` 的卡片，根 `config` **必须**显式设置 `"enable_forward": false`（否则报 `300220`）。英语盲听折叠统一使用客户端原生 `collapsible_panel`（`"expanded": false`），无需服务端点击展开回调。
-   - **学习引擎全部卡片按钮 `button.value` 强类型契约**（在 `engine.ts` 入口使用 Zod Discriminated Union 一次性校验）：
-     ```ts
-     export const LearningCardActionSchema = z.discriminatedUnion('action', [
-       z.object({
-         action: z.literal('submit_review'),
-         episodeId: z.coerce.number().int().positive(),
-       }),
-       z.object({
-         action: z.literal('skip_episode'),
-         episodeId: z.coerce.number().int().positive(),
-       }),
-       z.object({
-         action: z.literal('confirm_level_up'),
-         trackId: z.coerce.number().int().positive(),
-         targetLevel: z.enum(['L2', 'L3', 'L4']),
-       }),
-     ]);
-     ```
-   - **防连点并发锁（`gradingEpisodeIds: Set<number>`）**：用户点击 `submit_review`（或发 `/submit`）时，先同步检查：① 该集状态是否为 `pushed | collecting` 且已有至少 1 条作答；② `!gradingEpisodeIds.has(episodeId)`。若已在批改中，立即返回 Toast `正在批改中，请勿重复提交`；否则加入 `gradingEpisodeIds`，立即返回 Toast `已提交，正在听音批改中...`，并在 `ctx.runInBackground` 的 `finally` 中移除锁。
+3. 用 `node:child_process` 的 `execFile` 和参数数组启动 FFmpeg、ffprobe。下列命令用占位路径表示。拼接清单与各分段在同一目录，使用相对文件名，例如 `file 'seg-0.mp3'`。
 
-### 4.2 火山引擎豆包 TTS `1024 字节` 硬限制、按句分段与 FFmpeg 双向转码
-
-1. **为什么必须分段**：火山引擎同步接口 `POST https://openspeech.bytedance.com/api/v1/tts` 单次请求的 `request.text` 最大仅支持 **1024 UTF-8 字节（约 300 个汉字）**。800–1200 字的历史故事单次直传必挂。
-2. **纯函数按句切分规则（`splitTextIntoTtsChunks(text, maxChars = 240)`）**：
-   - 先按句末标点与换行符（`(?<=[。！？；.!?\n])`）切为自然句，再贪心合并相邻短句，确保每块长度 **`≤ 240` 字符**（UTF-8 约 ≤ 720 字节，留足安全余量）；若单句超 240 字则再按逗号/空格二次切分。
-3. **火山 HTTP 请求细节（`src/platform/ai/tts.ts`）**：
-   - Header：`Authorization: Bearer; ${config.VOLC_TTS_ACCESS_TOKEN}`（注意 `Bearer` 后是**分号加空格**）与 `Content-Type: application/json`。
-   - Body：`app: { appid: config.VOLC_TTS_APP_ID, token: config.VOLC_TTS_ACCESS_TOKEN, cluster: config.VOLC_TTS_CLUSTER }`，`audio: { voice_type: voice.voiceType, encoding: 'mp3', speed_ratio: voice.speedRatio }`，`request: { reqid: randomUUID(), text: chunk, text_type: 'plain', operation: 'query' }`。
-   - 校验：HTTP 200 且 `json.code === 3000` 且非空 `json.data`，否则直接抛错（Fail-Fast）；将每段 Base64 解码写入临时 `seg-0.mp3, seg-1.mp3...`。
-4. **FFmpeg 一步无缝拼接转飞书 OPUS + 反向转 WAV（`src/platform/ai/audio.ts`）**：
-   全部使用 `node:child_process` 的 `execFile`（严禁 shell 字符串拼接）：
    ```bash
-   # 1) 生成 concat 清单 list.txt（每行: file '/tmp/lark-bot/<uuid>/seg-0.mp3'），一步合并并编码为 16kHz 单声道 VoIP OPUS
    ffmpeg -y -f concat -safe 0 -i <list.txt> -c:a libopus -ar 16000 -ac 1 -b:a 24k -application voip <output.opus>
-
-   # 2) 提取精确毫秒时长：Math.round(parseFloat(stdout) * 1000)
    ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <output.opus>
-
-   # 3) 反向链路：飞书用户语音 OPUS -> 阿里云百炼 Qwen-Omni 16kHz 单声道 WAV
    ffmpeg -y -i <input.opus> -acodec pcm_s16le -ar 16000 -ac 1 <output.wav>
    ```
-   - **临时目录确定性回收**：每次合成或每次批改在 `os.tmpdir()/lark-bot/<uuid>/` 创建独立子目录，外层用 `try { ... } finally { await fs.rm(workDir, { recursive: true, force: true }); }` 一次性清空全部分段文件与转码产物。
 
-### 4.3 DeepSeek `json_object` 与阿里云百炼 `Qwen-Omni` 流式结构化边界（`src/platform/ai/llm.ts`）
+   `ffprobe` 输出须解析为有限正数秒，乘 1000 四舍五入后为正整数毫秒。OPUS 的探测采样率采用容器/编解码器报告值，门禁验证编码、单声道和时长。反解 WAV 的采样率门禁为 16000 Hz。
 
-环境变量严格对齐 `src/config.ts`：`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 与 `OMNI_BASE_URL` / `OMNI_API_KEY` / `OMNI_MODEL`。
+4. `audio.ts` 实现并导出 `withTempWorkDir`，在 `os.tmpdir()/lark-bot/<uuid>/` 创建独立目录，外层 `finally` 执行 `await fs.rm(workDir, { recursive: true, force: true })`。生成外层在该作用域内调用 `synthesizeFeishuOpus(text, voice, workDir)` 并等待飞书上传；语音批改外层用同一作用域下载 OPUS、调用 `convertOpusToWav(opusPath, workDir)` 并等待模型听音（含修正重试）。返回路径的子函数不回收目录。
 
-1. **DeepSeek 结构化文本输出（`generateStructured`）硬约束**：
-   - **严禁传 `response_format: { type: 'json_schema' }`**（DeepSeek 原生 API 不支持，会报 HTTP 400）。
-   - 必须传 `response_format: { type: 'json_object' }` 与 `max_tokens: 4096`。
-   - System Prompt 尾部统一自动追加 JSON Schema 契约（同时满足 DeepSeek 强制要求 Prompt 含 `"json"` 关键字的规则）：
-     ```ts
-     const jsonSchemaText = JSON.stringify(z.toJSONSchema(schema));
-     const systemContent = `${prompt.system}\n\nYou MUST output a single valid json object strictly matching this JSON Schema (no extra commentary):\n${jsonSchemaText}`;
-     ```
-2. **阿里云百炼 `Qwen-Omni` 原生听音（`evaluateAudio`）硬约束**：
-   - **强制 `stream: true` 与 `modalities: ['text']`**（百炼 `Qwen-Omni` 不支持非流式调用，传 `stream: false` 直接报错）。
-   - **音频必须为 Data URI 格式 WAV**：`data:audio/wav;base64,${wavBuffer.toString('base64')}`，`format: 'wav'`。
-   - 多条用户分段语音按作答时间顺序依次放入同一条 `user` 消息的 `content` 数组中，模型同样通过 System Prompt 注入 `z.toJSONSchema(schema)`，循环拼接 `chunk.choices[0]?.delta?.content ?? ''` 得到完整字符串。
-3. **单一边界解析与最多 1 次带错重试**：
-   - 在 `llm.ts` 内部统一剥离可能包裹的首尾 ```` ```json ... ``` ```` 围栏后执行 `schema.parse(JSON.parse(cleaned))`。
-   - 若首次解析或 Zod 校验抛错，将原始输出与 `ZodError.message` 附入对话做**最多 1 次**修正重试；若仍失败，直接向上抛出错误，**绝不伪造默认数据兜底**。
+### 4.3 DeepSeek 与 Qwen-Omni
+
+两个 `openai` 客户端使用注入的 Base URL、密钥与模型，设置 `timeout: 120_000`、`maxRetries: 1`。HTTP 传输重试与下述输出修正次数各自独立。
+
+- **DeepSeek**。默认 `deepseek-flash`。Chat Completions 的结构化请求用 `response_format: { type: 'json_object' }`、`max_tokens: 4096`，显式关闭思考模式（`thinking: { type: 'disabled' }`）。System Prompt 包含 `json`，用 `z.toJSONSchema(schema)` 注入输出形状并要求顶层单一对象。大纲响应形如 `{ "items": [...] }`，引擎读取 `items` 后写库。自由文字问答使用 `generateText`。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
+- **Qwen-Omni**。使用支持多段音频与文本组合的模型，例如 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。本项目固定 `stream: true` 和 `modalities: ['text']`，同一条 user 消息中按 `created_at ASC, id ASC` 交错放入 `{ type: 'text', text }` 与 `{ type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,...', format: 'wav' } }`。批改指令及 JSON Schema 随 Prompt 传入，拼接流式 `delta.content` 形成输出，忽略无内容增量。 [百炼 Qwen-Omni](https://www.alibabacloud.com/help/zh/model-studio/qwen-omni)
+- **模型输出边界**。在 `llm.ts` 去掉可选首尾 JSON 代码围栏后执行 `schema.parse(JSON.parse(cleaned))`。仅在首次 JSON 解析或 Zod 校验失败时附上原始输出与实际解析/校验错误，做一次修正。重试保留原输入（包括音频部件）且失败直接上抛。模型 Schema 保持可转为 JSON Schema，依赖业务上下文的判定留在相应业务流程。
 
 ---
 
-## 5. 核心领域逻辑、学科 Schema 与调度边界
+## 5. 领域逻辑与状态边界
 
-### 5.1 FSRS 记忆调度封装（`src/capabilities/learning/fsrs.ts`）
+### 5.1 FSRS 与补讲
 
-直接复用 `ts-fsrs` 官方库，纯函数无 I/O：
+- `fsrs.ts` 用 `createEmptyCard(now)` 实现 `createInitialCard(now)`，用 `fsrs(generatorParameters({ enable_fuzz: true }))` 的 `repeat(card, now)[grade].card` 实现复习。评分 `1..4` 映射 `Rating.Again / Hard / Good / Easy`。仓储往返完整的 v5 Card 参数（含 `learning_steps`）。
+- 生成前从同一 `bot_id` 下取 `due_at <= now` 的卡，按 `due_at ASC, id ASC` 排序，历史最多 1 张、英语最多 2 张。传给 `buildEpisodePrompt`，与生成成果一起保存到 `ready`（`due_card_ids_json`）。后续发送与批改沿用这批 ID。
+- 完成复盘时，在同一 SQLite 事务内更新剧集为 `completed`、写 `feedback_json`、调度抽中的旧卡，并将 `new_knowledge_items_json` 和英语 `extraCardsToCreate` 按 `(bot_id, card_key)` upsert。旧键只更新 `prompt/reference`，保留记忆状态；新键用 `createInitialCard(now)`。批改输出的 `reviewedCardRatings` 只接受 `due_card_ids_json` 白名单中的对应 Bot 卡片，每个卡 ID 计一次，保留首条有效评分并将过滤后的结果写入反馈。跳过或归档未完成剧集时不写入新卡。
+- 生成同轨道第 `N` 集时，只查询 `order_index < N` 且 `status = 'completed'` 的剧集，按 `ORDER BY order_index DESC LIMIT 1` 取一条。仅当该集 `needs_remediation = 1` 且 `remediation_note` 非空时，将该说明传入 `previousRemediationNote`，其余情况传 `null`。新的已完成复盘成为后续补讲来源，中间跳过的剧集不改变该来源。
 
-```ts
-import { createEmptyCard, fsrs, generatorParameters, Rating, type Card, type Grade } from 'ts-fsrs';
+### 5.2 学科生成与评分契约
 
-const scheduler = fsrs(generatorParameters({ enable_fuzz: true }));
+| 契约 | 历史 | 英语 |
+|---|---|---|
+| 大纲 | `{ items }` 含 10–20 集，`orderIndex` 从 1 连续递增，焦点包括事件与因果锚点 | `{ items }` 含 10–15 集，`orderIndex` 从 1 连续递增，场景递进 |
+| 剧本 | 聚焦 1 个核心事件，目标 800–1200 字，Schema 700–1400 字符；有补讲时开篇 2–3 句补讲；非末集预告「明天我们讲……」，末集专题收束 | 英文朗读稿按档位词数、语速与词块数，复用薄弱词块；`displayTranscript` 提供原文、按档位匹配的中文释义或要点及核心词块 |
+| 三问 | 复述因果、追问决策、连接到期历史事件。无卡时 Q3 关联上一集核心事件，首集做本集关键决策的反事实追问 | 英文复述、今日词块造句、到期旧卡抽查。无卡时 Step 3 用本集第 3 个核心词块造句 |
+| 新卡与补讲 | 1–2 张本集核心因果卡；关键遗漏或偏差用 `needsRemediation` 和 ≤100 字 `remediationNote` | 3–5 张核心词块卡（按档位）；典型高频病句可生成 0–2 张额外卡 |
 
-const RATING_MAP: Record<1 | 2 | 3 | 4, Grade> = {
-  1: Rating.Again,
-  2: Rating.Hard,
-  3: Rating.Good,
-  4: Rating.Easy,
-};
+按作答快照计算 `audioCount`，两种学科均在有音频时调用 `evaluateAudio`，纯文字调用 `generateStructured`。调用前取 `getReviewSchema(audioCount > 0)`。历史两分支可返回同一 Schema。所有 `1..4` 离散评分字段统一使用 `z.literal([1, 2, 3, 4])`，包括 `rating`、`reviewedCardRatings[].rating`、英语 `dimensions.comprehension`、`dimensions.grammar` 和含语音分支的 `dimensions.pronunciation`。英语 Schema 必须有 `dimensions`，纯文字分支的 `pronunciation` 使用 `z.null()`。
 
-export function createInitialCard(now: Date): Card {
-  return createEmptyCard(now);
-}
+引擎按校验后的评分维度确定性计算英语综合分及评级，并写库。
 
-export function reviewFsrsCard(card: Card, rating: 1 | 2 | 3 | 4, now: Date): Card {
-  return scheduler.repeat(card, now)[RATING_MAP[rating]].card;
-}
-```
+- 含语音：`overallScore = Number(((comprehension + grammar + pronunciation) / 3).toFixed(2))`。
+- 纯文字：`overallScore = Number(((comprehension + grammar) / 2).toFixed(2))`，发音分为 `null`，反馈卡省略发音评分。
+- 两分支统一使用 `rating = Math.min(4, Math.max(1, Math.round(overallScore))) as 1 | 2 | 3 | 4`。历史综合分使用历史 Schema 的分值，综合档也按同一公式对齐。旧卡各自的 `reviewedCardRatings[].rating` 用于 FSRS 调度。
 
-### 5.2 英语 L1–L4 配置与带迟滞的升降级纯函数（`src/bots/english/levels.ts`）
+### 5.3 提交、跳过与反馈恢复
 
-```ts
-export type EnglishLevel = 'L1' | 'L2' | 'L3' | 'L4';
+1. 收到文本或语音作答时，依据当前待复盘集写入 `learning_submissions` 并将首条作答推进为 `collecting`。显式 `/ask <问题>` 跳过作答收集，无待复盘集时普通文字视为自由追问。自由追问场景收到纯语音仅回复「自由追问请发送文字（或 `/ask <问题>`）；如需开启新课程请发 `/now`」。
+2. `submit_review` 或 `/submit` 同步查验归属、活跃状态与 `gradingEpisodeIds`，读取按 `created_at ASC, id ASC` 排序的前 10 条作答 ID。0 条即提示先作答。已有锁时返回「正在批改中，请勿重复提交」。锁定并登记后台任务后立即应答，后台按该 ID 快照原顺序读取；批改期间继续作答提示「正在批改中，请等待反馈返回」，`/skip` 或跳过按钮提示「正在批改中，无法跳过」。后台在 `finally` 释放锁。
+3. 批改失败且未落库时保留作答与 `collecting`，用户可再次提交。批改落库成功且 `completed`、`feedback_json` 非空时，原卡提交按钮在校验归属后允许重发同一反馈。 `/submit` 在无当前阻塞集时重发该 Bot 同一绑定用户最近一次已完成反馈。如有更新的阻塞集，原卡提交回明确旧卡提示，`/submit` 处理当前集。旧卡跳过或无效升档只回明确 Toast。
+4. 反馈重发在受追踪任务中只发已有反馈卡。发卡在回调应答预算内成功时回 Toast「批改已完成，已重新发送反馈卡片」。发卡较慢时先在 3 秒内回「批改已完成，正在重新发送反馈卡片」，由同一任务继续发卡；失败由 runtime 提示。 `/submit` 用文字回复相同结果。重发不调用模型、不再写 FSRS。
+5. `/skip` 仅对当前阻塞集生效，落库为 `skipped` 后立即申请推送下一集。 `/topic` 成功生成新大纲后，在同一事务归档旧活跃轨道并创建新轨道及大纲。批改及生成/发卡在途时拒绝会改变其前提的跳过、换专题或档位操作，返回稍后再试提示。
 
-export interface EnglishLevelSpec {
-  readonly level: EnglishLevel;
-  readonly label: string;
-  readonly cefr: string;
-  readonly minWords: number;
-  readonly maxWords: number;
-  readonly speedRatio: number;
-  readonly chunkCount: number;
-  readonly nextLevel: EnglishLevel | null;
-}
+### 5.4 英语等级与统计
 
-export const ENGLISH_LEVELS: Record<EnglishLevel, EnglishLevelSpec> = {
-  L1: { level: 'L1', label: '基础恢复', cefr: 'A1-A2', minWords: 120, maxWords: 160, speedRatio: 0.85, chunkCount: 3, nextLevel: 'L2' },
-  L2: { level: 'L2', label: '日常表达', cefr: 'A2-B1', minWords: 180, maxWords: 240, speedRatio: 0.95, chunkCount: 4, nextLevel: 'L3' },
-  L3: { level: 'L3', label: '流畅交流', cefr: 'B1-B2', minWords: 250, maxWords: 320, speedRatio: 1.0,  chunkCount: 4, nextLevel: 'L4' },
-  L4: { level: 'L4', label: '地道进阶', cefr: 'B2-C1', minWords: 350, maxWords: 420, speedRatio: 1.0,  chunkCount: 5, nextLevel: null },
-};
+| 档位 | CEFR | 词数 | 语速 | 词块数 | 下一档 |
+|---|---|---:|---:|---:|---|
+| L1 | A1–A2 | 120–160 | 0.85 | 3 | L2 |
+| L2 | A2–B1 | 180–240 | 0.95 | 4 | L3 |
+| L3 | B1–B2 | 250–320 | 1.00 | 4 | L4 |
+| L4 | B2–C1 | 350–420 | 1.00 | 5 | — |
 
-/** 开启 ease_mode 时：目标词数缩减 20%，语速下调 0.10（最低 0.80） */
-export function resolveEffectiveLevelSpec(level: EnglishLevel, easeMode: boolean) {
-  const base = ENGLISH_LEVELS[level];
-  if (!easeMode) return base;
-  return {
-    ...base,
-    minWords: Math.round(base.minWords * 0.8),
-    maxWords: Math.round(base.maxWords * 0.8),
-    speedRatio: Math.max(0.8, Number((base.speedRatio - 0.1).toFixed(2))),
-  };
-}
+- `resolveEffectiveLevelSpec` 在 `ease_mode` 下将词数上下限乘 0.8 后四舍五入，语速减 0.10 并保持至少 0.80，词块数照表。
+- `recentScores` 是当前 `bot_id = 'english'`、当前 `generated_level`、当前连续档位周期内推送的最近最多 7 条 `completed` 剧集的 `review_score`，按 `completed_at DESC, id DESC` 排列。使用 `pushed_at >= level_started_at` 确认所属周期，换专题继承档位、周期与降压状态；实际切档开启新周期并关闭降压，切回旧档也重新累积。已发旧档的剧集仍可复盘，评分归原生成档位。
+- 遗忘率以近 14 天同 Bot `completed`、`completed_at >= now - 14 * 86_400_000` 的剧集为样本，遍历 `feedback_json.reviewedCardRatings`，仅统计当集 `due_card_ids_json` 命中的旧卡。计 `reviewCount14d` 和其中 `rating === 1` 的 `lapseCount14d`。样本 <3 时传 `lapseRate14d: null`，否则为两计数之比。
+- `evaluateEnglishLevelProgress` 与 `LearningStrategy.evaluateLevelProgress` 都接收 `lapseRate14d: number | null`。非 L4、已有 7 条综合分且均分 ≥3.3、遗忘率非空且 <0.15 时，`suggestLevelUp = true`。降压未启用时需连续 3 次 ≤2.0 才开启；启用后需最新一次 ≥3.0 方才关闭。无新样本维持原降压状态。
+- `confirm_level_up` 验证当前活跃轨道、用户、目标确为下一档及当前仍满足升档条件，才应用档位。 `/level` 仅英语接受 L1–L4。实际切档与 `ready → planned` 在同一事务完成，原待发内容、抽卡、音频与档位字段清空。
 
-export function evaluateEnglishLevelProgress(input: {
-  currentLevel: EnglishLevel;
-  currentEaseMode: boolean;
-  recentScores: readonly number[]; // 按时间倒序排列（最新一次在 index 0），最多 7 条
-  lapseRate14d: number;            // 近 14 天复习总记录中 rating===1 的占比 (0 ~ 1)；若无记录传 0
-}) {
-  const spec = ENGLISH_LEVELS[input.currentLevel];
-  const latestScore = input.recentScores[0];
-  const lastThree = input.recentScores.slice(0, 3);
+### 5.5 每日自动推送与手动恢复
 
-  // 迟滞自动降压：未降压时连续 3 次 <= 2.0 开启；已降压时需最新一次 >= 3.0 才解除
-  const enableEaseMode = input.currentEaseMode
-    ? (latestScore !== undefined ? latestScore < 3.0 : true)
-    : (lastThree.length === 3 && lastThree.every((s) => s <= 2.0));
+`CRON_PUSH` 仅接受 `M H * * *`（分钟 0–59，小时 0–23），默认 `0 8 * * *`，时区固定 `Asia/Shanghai`。定时、启动 `onReady` 一次和 `*/15 * * * *` 补跑均进入同一个每日用例。跨入口共享按 Bot 的生成/发送互斥，手动入口复用同一互斥。无活跃轨道、早于当日推送时刻、或该 Bot **任一轨道**的 `last_daily_push_date` 等于上海自然日 `todayStr` 时结束。
 
-  // 升档触发：至少 7 次有效复盘、均分 >= 3.3、近 14 天遗忘率 < 15%
-  const lastSeven = input.recentScores.slice(0, 7);
-  const avg7 = lastSeven.length === 7
-    ? lastSeven.reduce((acc, v) => acc + v, 0) / 7
-    : 0;
-  const suggestLevelUp = Boolean(
-    spec.nextLevel && lastSeven.length === 7 && avg7 >= 3.3 && input.lapseRate14d < 0.15,
-  );
+- **A · 待复盘**。当有 `pushed` 或 `collecting` 剧集时发防漏听提醒卡，标注当前阻塞集。成功后记当日日期，零 LLM/TTS 调用。
+- **B · 可推剧集**。已有 `ready` 则直接用已上传的 `file_key` 发卡。有 `planned` 时按序选下一条，完成 LLM、豆包 TTS、OPUS 转码及上传后先入库为 `ready`，写入生成结果、抽卡及新增知识项，再发卡。成功后事务置 `pushed`，写消息 ID、时间及当日自动推送日期。调用发卡失败时保留 `ready`，补跑或 `/now` 复用音频，零重复 LLM/TTS 请求。
+- **C · 专题完结**。既无阻塞集也无待发剧集，发完结卡，汇总本轨道完成集数和来源为本轨道的 FSRS 卡片数。自动发送成功后，同一事务置轨道 `completed` 并记日期。后续巡检仅处理 `active` 轨道。
 
-  return {
-    suggestLevelUp,
-    targetLevel: suggestLevelUp ? (spec.nextLevel ?? undefined) : undefined,
-    enableEaseMode,
-  };
-}
-```
-
-### 5.3 双 Bot 学科策略与 Zod Schema 具体契约（`bots/history` & `bots/english`）
-
-1. **`bots/history`（历史随身听）具体规则**：
-   - `outlineSchema`：长度 `10..20` 的数组，每项含 `orderIndex`（1 起连续递增）、`title`、`focusSummary`（明确单集核心冲突与因果锚点）。
-   - `episodeSchema`：
-     - `scriptText`：长度 `700..1400` 字符（目标 800–1200 字口语说书），若 `previousRemediationNote` 非空必须在开篇 2–3 句自然补讲纠偏；非本专题最后一集时以 `"明天我们讲"` 收尾预告下一集，最后一集则做专题收束总结。
-     - `questions`：严格 3 问元组 `[复述因果主线题, 关键决策动机追问题, 关联旧事件因果题]`（若有 `dueCards` 必须优先针对 `dueCards[0]` 提问连接）。
-     - `newKnowledgeItems`：`1..2` 个本集核心历史事件因果卡。
-   - `reviewSchema`：评估用户复述是否切中核心因果、细节是否准确；若关键因果漏掉或颠倒则 `needsRemediation: true` 并填写精炼 `remediationNote`（≤100 字）。
-
-2. **`bots/english`（英语陪练）具体规则**：
-   - `outlineSchema`：长度 `10..15` 的场景递进大纲。
-   - `episodeSchema`：
-     - `scriptText`：纯英文朗读稿，词数与复杂度严格遵循 `resolveEffectiveLevelSpec(level, easeMode)`；若有 `previousRemediationNote` 或薄弱旧词块，自然编入今日对话/短文。
-     - `displayTranscript`：Markdown 精读稿（包含英文原文、按档位匹配的中文翻译/要点、以及 `chunkCount` 个今日核心词块的音标/释义/例句，供盲听后点击 `collapsible_panel` 展开）。
-     - `questions`：严格 3 步元组 `[Step 1 英文复述指引, Step 2 今日核心词块造句任务, Step 3 到期旧词块/旧病句抽查题]`。
-     - `newKnowledgeItems`：`3..5` 个今日核心词块。
-   - `reviewSchema`：强制要求输出 `dimensions: { comprehension, grammar, pronunciation }`（各 `1..4` 整数），`overallScore` 为三项均值（保留 2 位小数），`gapsAndCorrections` 输出具体发音纠偏与 `"你说的原句 -> 更地道表达（原因）"` 对比；若发现典型高频中式病句，填入 `extraCardsToCreate`（`0..2` 条）自动纳入 FSRS 回访。
-
-### 5.4 每日状态推进、专题完结与休眠幂等补跑（`src/capabilities/learning/engine.ts`）
-
-除 `CRON_PREPARE`（默认 `55 7 * * *`）与 `CRON_PUSH`（默认 `0 8 * * *`）外，学习插件额外注册一条轻量补跑巡检 `*/15 * * * *` 并在 `onReady` 启动后执行 1 次 `catchUpDailyPushIfMissed(ctx)`：
-1. 若当前无 `active` 轨道（用户尚未发首条消息绑定 `chat_id`），直接跳过。
-2. 计算当前 `Asia/Shanghai` 自然日 `todayStr`（`YYYY-MM-DD`）与当日 `CRON_PUSH` 对应的目标时刻：
-   - **幂等短路**：若 `track.lastDailyPushDate === todayStr`，说明今天已经自动推过（无论是新集卡、防漏听提醒卡还是完结卡），立即返回。
-3. **每日推送三分支判定**（08:00 准点触发或晚于 08:00 补跑触发时共用同一套逻辑，并在发送成功后立即将 `track.lastDailyPushDate` 更新为 `todayStr`）：
-   - **分支 A（防漏听暂停）**：存在 `status IN ('pushed', 'collecting')` 的未复盘剧集 → 发送轻量「复习提醒卡」（带 `skip_episode` 按钮），**绝不调用 LLM/TTS**。
-   - **分支 B（正常推送）**：若已有 `ready` 剧集则直接发卡并置 `pushed`；若尚无 `ready` 剧集（例如 07:55 时电脑正处于休眠，08:30 刚唤醒补跑）但存在下一条 `planned` 剧集 → 先同步执行 `prepareDailyEpisode` 生成 `ready` 剧集，再发卡并置 `pushed`。
-   - **分支 C（专题大纲完结）**：既无阻塞集、也无 `ready` 或 `planned` 剧集 → 发送「🎉 专题完结祝贺卡」（统计本轨道已完成集数与累计 FSRS 卡片数，提示发送 `/topic <新主题>` 开启下一程）。
+`/now` 与跳过后的推进共用 B、C 的生成与发送，成功的手动推送不占当日自动额度。有阻塞集时 `/now` 提示先复盘或跳过。手动完结同样置轨道 `completed`；主动创建新专题可随即用 `/now` 听首集。
 
 ---
 
-## 6. 生命周期与工程红线
+## 6. 生命周期与工程门禁
 
-1. **优雅启停（`src/platform/runtime.ts`）**：监听 `SIGINT` / `SIGTERM`，总超时上限 15 秒，按序执行：① 停止全部 `croner` 调度 → ② 等待 `inFlightTasks` Set 中正在运行的后台任务落库完成 → ③ 关闭全部飞书 `WSClient` → ④ 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并关闭 `better-sqlite3` 连接 → ⑤ `process.exit(0)`。
-2. **反防御与反冗余红线**：严格执行根目录 [AGENTS.md](../AGENTS.md) 中的 5 条死规矩（仅在 3 个外部边界做 Zod 校验、内部零重复判空、严禁吞错与假数据兜底、临时文件 `finally` 即删、零冗余代码与零审计系统）。
-
----
+- 启动时装配配置、SQLite 与插件，注册定时并启动 WS；就绪后调用一次插件 `onReady`。定时触发及业务任务均纳入 `inFlightTasks`，可定位用户的失败按 [AGENTS.md](../AGENTS.md) 提示。
+- `SIGINT/SIGTERM` 进入总时限 15 秒的优雅停机。先置 `shuttingDown = true` 拒绝新入站，停止全部 `croner` 并关闭 `WSClient`。再等待已登记的 `inFlightTasks` 落库，执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并关闭 SQLite，正常退出 `process.exit(0)`。超过时限记录 `ERROR` 后非零退出，下次启动从持久化状态恢复；仍有在途写入时不得抢先关闭 SQLite。
 
 ## 7. 测试与验收策略
 
-1. **离线确定性单元测试（`pnpm test`，零外部网络依赖）**：
-   - `tests/platform/db-and-config.test.ts`：配置缺失快速失败、SQLite WAL、单活跃轨道部分唯一索引、`processed_events` 幂等去重。
-   - `tests/platform/audio-and-ai.test.ts`：真实本机 FFmpeg 生成短音频 → 分段 `concat` 转 16kHz OPUS + `ffprobe` 时长 → 反向转 16kHz WAV + 临时目录清空；火山 TTS `splitTextIntoTtsChunks` 边界切分；LLM JSON 围栏剥离与单次带错重试。
-   - `tests/platform/runtime-and-feishu.test.ts`：卡片动作边界校验、顶层异常隔离不崩进程、优雅关闭等待后台任务。
-   - `tests/learning/fsrs.test.ts` & `tests/learning/engine-fsm.test.ts`：内存 SQLite 下验证完整学习闭环、防漏听暂停、防双击并发锁、`/skip` 推进、大纲完结卡与 `last_daily_push_date` 休眠幂等补跑。
-   - `tests/bots/history.test.ts` & `tests/bots/english.test.ts`：历史与英语 Prompt/Schema 契约、英语 `ease_mode` 迟滞开启/解除与近 7 次滑窗升档判定。
-2. **真机外部链路冒烟脚本（`pnpm smoke` -> `scripts/smoke.ts`）**：
-   - 读取真实 `.env`，依次实测：① DeepSeek `json_object` 结构化生成；② 火山豆包多段 TTS 合成 + FFmpeg `concat` 输出 OPUS 与毫秒时长；③ 阿里云百炼 `Qwen-Omni` 流式 WAV 音频理解并校验临时文件零残留。
+1. **`tests/architecture.test.ts`**。用 TypeScript AST 静态扫描 `src/**`，解析静态导入、转导出、动态导入与类型导入的目标，含相对 `.js` 到源文件的解析及包子路径。依 [架构 §2.1](./02-ARCHITECTURE.md#21-依赖白名单) 检查层级包白名单和跨 Bot 引用。检查 `catch` 子句与 Promise `.catch`，仅保留 AGENTS 授权位置；允许仅释放资源的 `try/finally`。识别 Zod 的 `.parse/.safeParse` 及异步变体调用（含链式或导入 Schema），并允许 `JSON.parse`、`z.toJSONSchema` 与内部 Schema 定义。失败输出文件、行号、规则和修复提示。
+2. **`db-and-config.test.ts`**。边界配置、严格 Cron、临时文件库 WAL、共用迁移生成 5 张应用表、部分唯一索引和消息幂等。
+3. **`audio-and-ai.test.ts`**。真实 FFmpeg 拼接的 OPUS 验证 `codec_name=opus`、`channels=1`、`durationMs>0`，反解 WAV 验证 `codec_name=pcm_s16le`、`sample_rate=16000`、`channels=1`。验证临时目录消费后清理、三级分段、混合作答顺序、JSON 对象与一次带错修正。
+4. **`runtime-and-feishu.test.ts`**。单聊、消息去重时机、非法回传和 raw 响应格式、后台错误隔离、拒绝新入站以及等待已有任务落库。
+5. **`fsrs.test.ts`、`engine-fsm.test.ts`**。FSRS 纯函数和内存 SQLite 状态机，覆盖当日三分支、启动与 15 分钟补跑、换题后按 Bot 幂等、`ready` 重发、快照和双击、跳过、反馈重发、补讲与记忆写入事务。
+6. **`history.test.ts`、`english.test.ts`**。学科 Prompt、Schema、引擎集成、切档重置、英语纯文字空发音分和有音频三项评分，覆盖不足 3 条旧卡样本、7 次窗口与迟滞降压。
+7. **M6 真机验收**。 `pnpm smoke` 用真实环境验证 DeepSeek 对象、豆包合成并转 OPUS、百炼多段 WAV 流式听音及清理。飞书客户端执行 [M6 的 5 步](../PLAN.md#m6--装配与真机验收)。

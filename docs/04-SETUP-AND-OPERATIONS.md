@@ -1,7 +1,7 @@
 # 环境配置、飞书应用搭建与运维指南
 
-> **文档版本**：v1.1  
-> **目标**：指导开发者从零完成本地/服务器环境准备、飞书双 Bot 配置、国内 AI/TTS 密钥申请、零代码数据查看与 7×24 稳定运行。
+> **文档版本**：v1.2
+> **状态**：M0 实施前基线。脚本随里程碑提供，真机验收见 [M6](../PLAN.md#m6--装配与真机验收)。
 
 ---
 
@@ -9,12 +9,14 @@
 
 | 依赖 | 最低版本 | 检查命令 | macOS 安装 / 启用参考 |
 |---|---|---|---|
-| **Node.js** | `22.x LTS` 或以上 | `node -v` | `brew install node@22`（Node 22/24/26 均支持） |
-| **pnpm** | `9.x` / `10.x` | `pnpm -v` | `corepack enable pnpm`（Node 自带 Corepack 一键启用） |
+| **Node.js** | `22.x LTS` 或以上 | `node -v` | `brew install node@22` |
+| **pnpm** | `10.x`（按项目锁定版本） | `pnpm -v` | `corepack enable pnpm` |
 | **FFmpeg**（含 `ffprobe`） | `6.x` 或以上 | `ffmpeg -version && ffprobe -version` | `brew install ffmpeg` |
 | **飞书客户端** | `V7.49` 或以上 | 飞书「关于」页面查看 | 升级至最新版（Card 2.0 音频组件与折叠面板硬要求） |
 
-> 需确认 FFmpeg 内置 `libopus` 编码器：`ffmpeg -encoders 2>/dev/null | grep libopus` 应有输出。
+> 运行 `ffmpeg -encoders 2>/dev/null | grep libopus` 确认 FFmpeg 内置 `libopus` 编码器，预期有匹配输出。
+
+Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。若 `corepack` 缺失或报签名错误，运行 `npm install -g corepack@latest` 后执行 `corepack enable pnpm`。在仓库运行 `pnpm -v`，核对版本与 `package.json.packageManager` 一致。 [Corepack 安装说明](https://github.com/nodejs/corepack#how-to-install) · [pnpm 10 安装说明](https://pnpm.io/10.x/installation)
 
 ---
 
@@ -55,25 +57,23 @@
 
 | 服务 | 用途 | 申请与关键配置提示 |
 |---|---|---|
-| **DeepSeek 开放平台** | 历史/英语大纲、每日剧本、纯文本批改与自由追问 | 获取 `API Key`；Base URL 为 `https://api.deepseek.com`；模型推荐 `deepseek-chat`。 |
-| **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘） | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；模型推荐 `qwen3.5-omni-flash` / `qwen3.8-omni-flash`。 |
+| **DeepSeek 开放平台** | 历史/英语大纲、每日剧本、纯文本批改与自由追问 | 获取 `API Key`；Base URL 为 `https://api.deepseek.com`；默认 `deepseek-flash`，可按账号模型列表改用 `deepseek-v4-pro` 等兼容模型。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
+| **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘） | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；使用支持多段音频的 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。 |
 | **火山引擎语音技术（豆包 TTS）** | 中文说书与英文自然音色合成（V1 唯一 TTS 实现） | 控制台创建语音合成应用，获取 `AppID`、`Access Token`、`Cluster`（默认 `volcano_tts`）与选定中英文 `voice_type`。 |
 
 ---
 
 ## 4. 环境变量契约模板（`.env.example`）
 
-所有环境变量在启动时经 `src/config.ts` 的 `Zod` Schema 严格校验（字段命名与全仓代码 100% 一致），缺少必填项立即快速失败并给出明确字段报错：
+M1 按以下模板建立 `.env.example`。启动时由 `src/config.ts` 校验，缺必填项时给出字段错误。
 
 ```env
 # === 基础运行配置 ===
 NODE_ENV=production
 LOG_LEVEL=info
-TZ=Asia/Shanghai
 DATABASE_PATH=./data/lark-bot.db
 
-# === 每日定时任务（24小时制 Cron，默认 Asia/Shanghai 时区）===
-CRON_PREPARE=55 7 * * *
+# === 每日推送（M H * * *，固定 Asia/Shanghai）===
 CRON_PUSH=0 8 * * *
 
 # === 飞书 Bot #1：历史随身听 ===
@@ -87,7 +87,7 @@ ENGLISH_FEISHU_APP_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 # === 文本大模型（DeepSeek，OpenAI 兼容 json_object 协议）===
 LLM_BASE_URL=https://api.deepseek.com
 LLM_API_KEY=sk-xxxxxxxxxxxxxxxx
-LLM_MODEL=deepseek-chat
+LLM_MODEL=deepseek-flash
 
 # === 原生音频多模态模型（阿里云百炼 Qwen-Omni，强制 stream=true）===
 OMNI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
@@ -102,7 +102,7 @@ HISTORY_TTS_VOICE=zh_male_jingqiang_moon_bigtts
 ENGLISH_TTS_VOICE=en_female_amanda_mars_bigtts
 ```
 
-> **安全提醒**：真实 `.env` 必须加入 `.gitignore`，严禁提交至 Git 仓库。
+> 每日推送在指定时刻启动生成并发卡。进程就绪后巡检一次，运行期每 15 分钟补跑。请将含密钥的真实 `.env` 保留在本机，按 `.gitignore` 排除。
 
 ---
 
@@ -112,15 +112,15 @@ ENGLISH_TTS_VOICE=en_female_amanda_mars_bigtts
 
 ```bash
 # 安装依赖（package.json 已声明 pnpm.onlyBuiltDependencies 允许编译 better-sqlite3）
-pnpm install
+pnpm install --frozen-lockfile
 
-# 执行数据库结构迁移（首次启动及更新 Schema 后）
+# 显式执行已生成的迁移（启动自动执行同一迁移）
 pnpm db:migrate
 
 # 类型检查与核心纯函数 / 状态机单元测试（离线零外部 API 依赖）
 pnpm typecheck && pnpm test
 
-# 真机外部 API 连通性冒烟校验（需配置真实 .env，实测 DeepSeek + 豆包分段 TTS 转 OPUS + Qwen-Omni 听音）
+# 真机外部 API 连通性冒烟校验（需配置真实 .env，实测 DeepSeek + 豆包分段 TTS 转 OPUS + Qwen-Omni 多段 WAV 听音）
 pnpm smoke
 
 # 开发模式运行（TypeScript 热启动）
@@ -141,7 +141,7 @@ pnpm db:studio
 ## 6. 生产部署与数据备份
 
 ### 6.1 单进程 7×24 托管（轻量云服务器 / 常开 Mac）
-由于系统为单进程模块化单体（内存约 60–120 MB，无外部数据库容器），最简且最稳的托管方式为 `systemd`（Linux）或 `pm2`：
+由于系统为单进程模块化单体，可使用 `systemd`（Linux）或 `pm2`：
 
 ```ini
 # /etc/systemd/system/lark-bot.service
@@ -164,10 +164,10 @@ TimeoutStopSec=20
 WantedBy=multi-user.target
 ```
 
-> `TimeoutStopSec=20` 略大于应用内 15 秒优雅关闭上限，确保重启服务时正在进行的批改与 WAL Checkpoint 完整落盘。
+> `TimeoutStopSec=20` 给应用的 15 秒停机预算留出余量。应用先停入站与调度，再等待在途任务；正常收尾时执行 WAL Checkpoint。超时后由下次启动及用户重试恢复持久化状态。
 
 ### 6.2 SQLite WAL 安全备份
-因启用了 WAL 模式，直接 `cp lark-bot.db` 可能漏掉 `-wal` 日志文件。推荐使用 SQLite 官方在线备份命令，每天 1 条 cron 即可实现无锁热备：
+因启用了 WAL 模式，直接 `cp lark-bot.db` 可能漏掉 `-wal` 日志文件。推荐使用 SQLite 官方在线备份命令，可由定时任务运行。
 
 ```bash
 sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%F).db'"
@@ -180,13 +180,26 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 | 现象 / 错误码 | 根本原因 | 解决方案 |
 |---|---|---|
 | 飞书发卡报错 `300220` (`audio elem don't support forward`) | Card JSON 2.0 包含 `audio` 组件但未禁用转发 | 检查卡片根节点 `config.enable_forward` 是否显式设为 `false` |
-| 飞书发卡报错 `300240` (`file_key is invalid`) | 音频不是 OPUS，或上传文件的 Bot AppID 与发卡 Bot 不一致 | 确认经 FFmpeg 转码、`client.im.file.create` 传 `file_type='opus'` 且由同一 Bot 上传与发卡 |
+| 飞书发卡报错 `300230` | 同一张卡的 `audio_id` 重复 | 在整个卡片 JSON 中为每个音频元素分配以字母开头的唯一 ID |
+| 飞书发卡报错 `300240` | 发卡应用无法读取音频 `file_key` | 核对该 key 来自同一 Bot 的 `client.im.file.create`，上传类型为 `opus` |
 | 卡片音频显示降级占位图无法播放 | 飞书客户端版本低于 `V7.49` | 升级手机/桌面端飞书客户端至最新版本 |
-| 音频播放器进度条显示 `00:00` 或错乱 | 上传 `/im/v1/files` 时未传毫秒级 `duration` | 确认 `ffprobe` 正确返回时长并以整数毫秒传入上传接口 |
+| 音频播放器进度条显示 `00:00` 或错乱 | 上传或卡片音频元素的 `duration` 缺失或单位错误 | 将 `ffprobe` 秒数换算为正整数毫秒，同时用于上传参数和卡片元素 |
 | 点击【提交批改】提示卡片交互超时 | 回调处理器在返回响应前同步等待 LLM 批改 | 确保 `onCardAction` 仅校验参数并立即返回 Toast，耗时任务放入 `ctx.runInBackground` |
 | DeepSeek 请求返回 `400 Bad Request` | 误用了 OpenAI 专有的 `json_schema` 或 Prompt 未包含 `"json"` 单词 | 确认使用 `response_format: { type: 'json_object' }` 且 System Prompt 显式含 `"json"` 与 `z.toJSONSchema()` |
-| 火山豆包 TTS 合成长历史故事报错 | 单次请求 `text` 超过 `/api/v1/tts` 的 `1024 UTF-8 字节` 上限 | 确认已按句切分为 `≤ 240` 字符分段请求并用 FFmpeg `concat` 拼接转 OPUS |
-| 火山豆包 TTS 返回 `401` 鉴权失败 | `Authorization` Header 少了分号或 Token 过期 | 核对 Header 格式为 `Bearer; ${VOLC_TTS_ACCESS_TOKEN}`（注意分号加空格） |
-| 阿里云百炼 `Qwen-Omni` 报错不支持非流式 | 未开启 `stream: true` | 确认 `platform/ai/llm.ts` 固定传 `stream: true` 并拼接 `delta.content` |
-| 阿里云百炼 `Qwen-Omni` 报音频格式无效 | 直接传了 `.opus` 或未加 Data URI 前缀 | 确认先经 `toModelWav` 转 WAV，且 `input_audio.data` 以 `data:audio/wav;base64,` 开头 |
+| 火山豆包 TTS 合成长历史故事报错 | 单次请求 `text` 超过接口字节上限 | 检查三级切分后每段 ≤240 个 Unicode 码点且 ≤900 UTF-8 字节，再用 FFmpeg 拼接转 OPUS |
+| 火山豆包 TTS 返回 `401` 鉴权失败 | `Authorization` Header 少了分号或 Token 过期 | 核对 Header 格式为 `Bearer;${token}`（分号后无空格，使用 `VOLC_TTS_ACCESS_TOKEN` 的实际值） |
+| 阿里云百炼 `Qwen-Omni` 流式设置错误 | 未开启 `stream: true` | 确认 `platform/ai/llm.ts` 固定传 `stream: true` 并拼接 `delta.content` |
+| 阿里云百炼 `Qwen-Omni` 报音频格式无效 | 直接传了 `.opus` 或未加 Data URI 前缀 | 确认在临时目录内用 `convertOpusToWav` 转 WAV，且 `input_audio.data` 以 `data:audio/wav;base64,` 开头 |
 | `better-sqlite3` 启动报找不到 `.node` 绑定 | `pnpm` v10 默认拦截原生编译安装脚本 | 确认 `package.json` 含 `"pnpm": { "onlyBuiltDependencies": ["better-sqlite3"] }` 后重跑 `pnpm install` |
+
+
+飞书错误码以 [发送消息 API](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US) 为准。
+
+## 8. 恢复演练
+
+在测试 Bot 与测试数据库执行。用日志、SQLite 状态和客户端卡片核对结果。
+
+1. **晚启动或休眠**。让进程跨过当日 `CRON_PUSH` 时刻后启动或唤醒。核对当天自动推送一次，之后巡检及同日换专题均不会再次自动推送。新专题可用 `/now` 手动验证。
+2. **音频卡断点**。在上传成功且剧集已写为 `ready` 后，使一次发卡请求失败。恢复后等待巡检或发 `/now`。核对同一剧集沿用原 `file_key` 进入 `pushed`，期间无额外 LLM/TTS 请求。若网络故障发生在飞书可能已收下消息时，在防重窗口内用相同自动发卡参数补跑。
+3. **批改反馈断点**。在复盘与 FSRS 已落库后使反馈卡发送失败，恢复网络后重按原【提交批改】，或在无当前待复盘集时发 `/submit`。核对重发内容来自 `feedback_json`，模型及 FSRS 更新次数保持原值。
+4. **停机**。有在途任务时发送 `SIGTERM`，核对停止接收新业务、在预算内完成落库和正常关闭。重启后核对 SQLite 状态及恢复路径。对正常结束和可捕获失败，检查 `os.tmpdir()/lark-bot/` 下对应任务的 UUID 子目录已删除。

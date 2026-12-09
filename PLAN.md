@@ -1,64 +1,65 @@
-# PLAN.md — 自治开发里程碑与门禁账本
+# 自治开发里程碑与门禁账本
 
-> **编排模式**：T3 Code 跨引擎总控（Antigravity 总控 + 独立 Review / Codex `gpt-6.2-sol` 执行）  
-> **推进规则**：默认单线推进（M1 → M2 → M3 → M6）；**M4 与 M5 满足全部 4 条并行门槛，在 M3 锁死 `LearningStrategy` 契约后启用双 Worktree 真并行开发**。
+按 **M1 → M2 → M3 → M4 → M5 → M6** 严格串行。每个里程碑通过门禁和独立 Review 后，本地提交并登记账本，再开下一个干净线程。仅 M2 内部使用双 Worktree。实现文件以各节点白名单为准，本文件用于交接登记。
 
----
+M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git status --short` 在交接前须确认仅含授权成果，提交后工作树干净。
 
-## 里程碑总览
+## M1 · 工程骨架、配置、SQLite WAL
 
-- [ ] **M1**：工程骨架、入口配置契约与 SQLite WAL 存储底座
-- [ ] **M2**：`platform/` 外部适配器层（AI / 豆包分段 TTS / FFmpeg 双向转码 / 飞书网关 / 调度与优雅启停）
-- [ ] **M3**：`capabilities/learning/` 学习闭环核心引擎（仓储 / FSRS / Card 2.0 / 斜杠命令 / 状态机与防漏听）
-- [ ] **M4** *(与 M5 双 Worktree 并行)*：`bots/history/` 历史随身听策略插件
-- [ ] **M5** *(与 M4 双 Worktree 并行)*：`bots/english/` 英语陪练策略插件（L1–L4 + 迟滞降压 + 原生纠音）
-- [ ] **M6**：统一入口装配、休眠补跑巡检、真机冒烟脚本与全量构建收口
+- 文件白名单为 `package.json`、`pnpm-lock.yaml`、`tsconfig.json`、`tsconfig.build.json`、`drizzle.config.ts`、`.gitignore`、`.env.example`、`src/config.ts`、`src/platform/{logger,db}.ts`、`src/capabilities/learning/schema.ts`、`drizzle/**`、`tests/platform/db-and-config.test.ts`、`tests/architecture.test.ts`。
+- 门禁覆盖必填环境变量、非法每日 Cron、**临时文件 SQLite** 的 `PRAGMA journal_mode = wal`、共用迁移源生成 5 张应用表、单活跃轨道索引、消息幂等与架构规则。测试结束清理临时目录。
 
----
+## M2 · 平台外部适配器
 
-## 各节点范围白名单与确定性验收门禁
+并行条件集中在 M2：共享接口可先冻结，文件白名单互斥，各组有独立测试，集成可一次完成。两个 Worktree 从同一 M2.0 基线创建，各自隔离依赖工作目录、临时库和音频产物。
 
-### M1：工程骨架、入口配置契约与 SQLite WAL 存储底座
-- **依赖**：无（起始节点）
-- **文件白名单**：
-  - `package.json`（含 `zod@^4`, `pnpm.onlyBuiltDependencies: ["better-sqlite3"]`）、`tsconfig.json`、`drizzle.config.ts`、`.gitignore`、`.env.example`
-  - `src/config.ts`、`src/platform/logger.ts`、`src/platform/db.ts`、`src/capabilities/learning/schema.ts`、`drizzle/**`
-  - `tests/platform/db-and-config.test.ts`
-- **确定性门禁**：
-  - `pnpm typecheck && pnpm test` 全绿；验证 `.env` 缺失必填项时快速报错、SQLite WAL PRAGMA 生效、5 张表迁移成功、`learning_tracks` 部分唯一索引（单 `bot_id` 仅 1 条 `active`）与 `processed_events` 幂等去重生效。
+| 阶段 | 文件白名单与交接 |
+|---|---|
+| M2.0 | 串行锁定 `src/platform/plugin.ts`、`src/platform/ai/types.ts`，作为两组共同基线 |
+| WT-2A | `src/platform/ai/{audio,tts,llm}.ts`、`tests/platform/audio-and-ai.test.ts` |
+| WT-2B | `src/platform/feishu/{client,media,cards}.ts`、`src/platform/{runtime,scheduler}.ts`、`tests/platform/runtime-and-feishu.test.ts` |
+| M2.5 | 合并两组成果，串行运行全量门禁，清理两个 Worktree，做 **1 次联合独立 Review** |
 
-### M2：`platform/` 外部适配器层
-- **依赖**：M1
-- **文件白名单**：
-  - `src/platform/plugin.ts`、`src/platform/runtime.ts`、`src/platform/scheduler.ts`
-  - `src/platform/ai/types.ts`、`src/platform/ai/audio.ts`、`src/platform/ai/tts.ts`、`src/platform/ai/llm.ts`
-  - `src/platform/feishu/client.ts`、`src/platform/feishu/media.ts`、`src/platform/feishu/cards.ts`
-  - `tests/platform/audio-and-ai.test.ts`、`tests/platform/runtime-and-feishu.test.ts`
-- **确定性门禁**：
-  - `pnpm typecheck && pnpm test` 全绿；含**真实本机 FFmpeg 测试**（合成正弦测试音 → 多段 `concat` 转 16kHz 单声道 OPUS + `ffprobe` 毫秒时长提取 → 反向转 16kHz WAV → 验证临时文件零残留）、火山 TTS ≤240 字按句切分单测、DeepSeek/Qwen-Omni JSON 提取与单次校验重试单测、优雅关闭等待 `inFlightTasks` 单测。
+- 真实本机 FFmpeg 合成短段并拼接，`ffprobe` 断言 OPUS 的 `codec_name=opus`、`channels=1`、`durationMs>0`，反解 WAV 的 `codec_name=pcm_s16le`、`sample_rate=16000`、`channels=1`。上传或听音消费前文件可读，外层作用域成功与抛错后目录均清除。
+- 离线验证 TTS Unicode 长串与 UTF-8 上限、LLM 单次带错重试、飞书入站和回调协议、顶层异常隔离、停机先停入站再等后台落库。
 
-### M3：`capabilities/learning/` 学习闭环核心引擎
-- **依赖**：M2（本节点完成后即锁死 `LearningStrategy` 共享契约）
-- **文件白名单**：
-  - `src/capabilities/learning/strategy.ts`、`src/capabilities/learning/fsrs.ts`、`src/capabilities/learning/repository.ts`
-  - `src/capabilities/learning/cards.ts`、`src/capabilities/learning/commands.ts`、`src/capabilities/learning/engine.ts`
-  - `tests/learning/fsrs.test.ts`、`tests/learning/engine-fsm.test.ts`
-- **确定性门禁**：
-  - `pnpm typecheck && pnpm test` 全绿；基于内存 SQLite + Stub AI/Feishu 跑通完整状态机闭环：首次消息零配置绑定 → `/topic` 生成大纲 → 07:55 预生成 → 08:00 推送 → 多条语音聚合收集 → 防双击并发锁 + 异步批改 + FSRS 更新 → 次日未复盘防漏听暂停与提醒卡 → `/skip` 跳过推进 → 大纲耗尽完结卡 → 同一自然日 `last_daily_push_date` 幂等补跑。
+## M3 · 学习闭环引擎
 
-### M4：`bots/history/` 历史随身听插件 *(Worktree A，与 M5 并行)*
-- **依赖**：M3
-- **文件白名单**：`src/bots/history/**`、`tests/bots/history.test.ts`
-- **确定性门禁**：`pnpm typecheck && pnpm test` 全绿；验证 10–20 集因果大纲 Prompt/Schema、800–1200 字单核心事件与次日补讲注入、Q3 优先抽取到期 FSRS 历史节点、接入 `LearningEngine` 端到端闭环。
+- 文件白名单为 `src/capabilities/learning/{strategy,fsrs,repository,cards,commands,engine}.ts`、`tests/learning/{fsrs,engine-fsm}.test.ts`。交接时锁定 `LearningStrategy`。
+- 用内存 SQLite 和 AI/飞书替身验证首次绑定、专题、08:00 单阶段生成即推、防漏听、启动巡检与 15 分钟补跑、按 Bot/自然日幂等和完结状态。断开发卡后从同一 `ready` 复用 `file_key`，断开反馈后重发已落库结果。验证越权旧卡、提交批次快照及防双击、跳过与补讲顺延、FSRS 完成事务和到期卡白名单。
 
-### M5：`bots/english/` 英语陪练插件 *(Worktree B，与 M4 并行)*
-- **依赖**：M3
-- **文件白名单**：`src/bots/english/**`、`tests/bots/english.test.ts`
-- **确定性门禁**：`pnpm typecheck && pnpm test` 全绿；验证 L1–L4 词数/语速/词块配置、盲听默认折叠、`ease_mode` 连续 3 次 ≤2.0 开启与 ≥3.0 迟滞解除、近 7 次 ≥3.3 且 14 天遗忘率 <15% 升档建议与 `confirm_level_up` 生效、原生音频 3 维纠音与高频病句入库 FSRS。
+## M4 · 历史随身听
 
-### M6：统一入口装配、真机冒烟脚本与全量收口
-- **依赖**：M4 + M5 合并完成
-- **文件白名单**：`src/main.ts`、`scripts/smoke.ts`、`package.json`（如仅需补充 `smoke` script）
-- **确定性门禁**：
-  - `pnpm typecheck && pnpm test && pnpm build` 全绿，`dist/main.js` 产物干净生成；
-  - 用户填入真实 `.env` 后执行 `pnpm smoke`，实测 DeepSeek 结构化输出、火山豆包分段 TTS 转 OPUS、阿里云百炼 `Qwen-Omni` 流式 WAV 听音三项外部链路真实连通。
+- 文件白名单为 `src/bots/history/**`、`tests/bots/history.test.ts`。
+- 验证 10–20 集对象大纲、单事件目标 800–1200 字与 Schema 容差、最后一集收束、三问抽卡与无卡分支、补讲与引擎集成。
+
+## M5 · 英语陪练
+
+- 文件白名单为 `src/bots/english/**`、`tests/bots/english.test.ts`。
+- 验证 10–15 集、L1–L4、盲听折叠、文字与语音不同评分 Schema、迟滞降压、当前档位 7 次窗口、14 天样本门槛及确认升档、FSRS 集成。
+
+## M6 · 装配与真机验收
+
+- 文件白名单为 `src/main.ts`、`scripts/smoke.ts`、`package.json`（仅补 `smoke`）。
+- **Stage A · 构建及外部 API**。运行 `pnpm typecheck && pnpm test && pnpm build`，确认生成 `dist/main.js`。用真实 `.env` 运行 `pnpm smoke`，覆盖 DeepSeek 对象输出、豆包分段合成与 OPUS、百炼流式多音频 WAV 和临时清理。
+- **Stage B · 飞书客户端**。Stage A 通过后，在飞书 V7.49+ 按下列 5 步记录实际结果。真实凭证或客户端不可用时相应阶段仍待验收。
+
+1. 启动双 Bot，对两个 Bot 分别单聊 `/start`，确认绑定和双长连接，重连重投同一消息仅处理一次。
+2. 分别 `/topic`、`/now`，验证大纲集数、卡片 OPUS 播放、英语原文默认折叠且可展开。
+3. 发语音、文字、语音，点【提交批改】，3 秒内收到 Toast，随后验证反馈与 FSRS；英语另完成一次纯文字复盘，确认无发音分。
+4. 保留未复盘剧集，触发下一日定时或补跑，验证提醒卡与零生成调用，点【跳过】后验证下一集推进。
+5. 按[恢复演练](./docs/04-SETUP-AND-OPERATIONS.md#8-恢复演练)验证发卡断点、反馈重发与音频临时目录回收。
+
+## 里程碑执行交接账本（Execution Ledger）
+
+| 里程碑 | 状态 | 交接记录 |
+|---|---|---|
+| M0 | 已收口 | 七份规范定稿 |
+| M1 | 待执行 | — |
+| M2 | 待执行 | — |
+| M3 | 待执行 | — |
+| M4 | 待执行 | — |
+| M5 | 待执行 | — |
+| M6 | 待执行 | — |
+
+每次交接补记实现提交 SHA、命令结果、Review 结论与未决项。
