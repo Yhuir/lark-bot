@@ -36,8 +36,8 @@ flowchart TB
     subgraph L1["Layer 1: src/platform/ (通用飞书多 Bot 底座 · 100% 与业务无关)"]
         Runtime["runtime.ts\n插件注册表 + 优雅启停"]
         Feishu["feishu/\n多Bot WSClient + 幂等表 + 音频收发 + Card JSON 2.0"]
-        AI["ai/\nDeepSeek 文本 + Qwen-Omni 听音 + 商业 TTS + FFmpeg 双向转码"]
-        Cron["scheduler.ts\ncroner 定时调度 (Asia/Shanghai)"]
+        AI["ai/\nDeepSeek 文本 + Qwen-Omni 听音 + 火山豆包分段 TTS + FFmpeg 双向转码"]
+        Cron["scheduler.ts\ncroner 定时调度 + 15min 幂等补跑 (Asia/Shanghai)"]
         DB["db.ts\nbetter-sqlite3 (WAL) + Drizzle + processed_events"]
         Log["logger.ts\npino 轻量运行日志"]
     end
@@ -156,9 +156,8 @@ sequenceDiagram
     participant FSRS as ts-fsrs
 
     User->>GW: 发送语音 #1 (OPUS ≤60s)
-    GW->>DB: 幂等检查 processed_events(event_id)
-    GW->>GW: 下载 OPUS 到临时目录
-    GW->>Engine: onMessage(InboundMessage)
+    GW->>DB: 幂等检查并写入 processed_events(event_id)
+    GW->>Engine: onMessage(InboundMessage: messageId + fileKey，不下载音频)
     Engine->>DB: 写入 learning_submissions，状态 pushed -> collecting
     Engine->>GW: 轻提示「已收到第 1 条回答，答完请点【提交批改】」
 
@@ -168,19 +167,21 @@ sequenceDiagram
 
     User->>GW: 点击卡片按钮【提交批改】
     GW->>Engine: onCardAction(submit_review)
+    Engine->>Engine: 检查 episodeId 进程内批改并发锁（防双击重复扣费）
     Engine-->>GW: ≤100ms 立即返回 Toast「正在批改中...」（满足飞书 3s 超时约束）
     Note over Engine,AI: 后台异步执行批改任务（受 Graceful Shutdown 追踪）
     Engine->>DB: 拉取本集全部 submissions
     alt 含语音作答（英语必走 / 历史语音复盘复用）
+        Engine->>GW: 按 source_message_id + file_key 批量下载临时 OPUS
         Engine->>AI: toModelWav(FFmpeg) -> evaluateAudio(Qwen-Omni, stream=true)
-        AI-->>AI: 批改完毕立即删除临时 OPUS / WAV 文件
+        AI-->>AI: finally 块立即删除全部临时 OPUS / WAV 文件
     else 纯文字作答
-        Engine->>AI: generateStructured(DeepSeek)
+        Engine->>AI: generateStructured(DeepSeek, json_object)
     end
     Engine->>FSRS: 按评分计算新旧卡片下次复习时间 (due_at)
     Engine->>DB: 单事务落库：feedback + FSRS 卡片更新 + 状态置 completed
     opt 英语 Bot 专属
-        Engine->>Engine: evaluateLevelProgress(近 7 次复盘 + 近 14 天遗忘率)
+        Engine->>Engine: evaluateLevelProgress(含 ease_mode 迟滞判定 + 近 7 次滑窗)
     end
     Engine->>GW: 发送结构化复盘反馈卡（若达升档条件附【升级至 L{n}】按钮）
 ```
@@ -211,8 +212,8 @@ sequenceDiagram
   飞书官方 `@larksuiteoapi/node-sdk` 的长连接底层依赖 Node 生态的 `ws` / `axios` / `protobufjs`，在 Bun 兼容层长期挂机存在偶发断连风险。Node.js 22+ LTS + `better-sqlite3`（C++ 原生绑定）在本地存储性能上不逊于 `bun:sqlite`，且 7×24 挂机稳定性与开源项目通用度显著更高。
 - **为什么选 TypeScript 而不是 Python 或 Go？**  
   本系统 99.5% 的端到端耗时在外部 AI/TTS HTTP 请求，Go/Rust 的微秒级 CPU 优势体感为 0，且 Rust 无飞书官方 SDK、Go 缺乏 Zod 级别的类型与 JSON Schema 一体化体验；Python 版飞书 SDK 存在模块级全局 Event Loop 限制，双 Bot 需线程/子进程隔离。TypeScript 兼顾原生单进程多 Bot、`ts-fsrs` 官方活跃生态、Zod 强类型 AI 编排与未来 PWA/小程序类型共享。
-- **为什么不接入 `edge-tts`？**  
-  微软频繁升级 Edge Read Aloud 反滥用校验（`Sec-MS-GEC`），第三方逆向库频繁 403 不可靠。直接对接官方商业 TTS（火山豆包 TTS / 百炼 CosyVoice），代码只需维护极简官方接口，月均个人成本仅数元，音质与稳定性远胜逆向方案。
+- **为什么不接入 `edge-tts`，且 V1 只实现火山豆包 TTS 一家？**  
+  微软频繁升级 Edge Read Aloud 反滥用校验（`Sec-MS-GEC`），第三方逆向库频繁 403 不可靠；同时在 V1 同时维护两家商业 TTS 属于典型的 YAGNI 冗余。直接唯一对接**火山引擎豆包 TTS**（有声书说书表现力国内第一梯队），代码仅需 ~55 行原生 `fetch` + 按句分段 + FFmpeg 无缝拼接，零多余依赖、零闲置分支。
 - **为什么不单独接 Whisper / ASR？**  
   英语纠音刚需原生音频多模态模型（避免 Whisper 把错误发音和病句自动转写“洗白”）。既然已接入阿里云百炼 `Qwen-Omni`，历史 Agent 的语音复盘直接复用同一 `evaluateAudio` 接口，直接砍掉一整条独立 ASR 链路。
 - **为什么 V1 不引入 Web 框架（Hono / Fastify）？**  

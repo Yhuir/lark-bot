@@ -1,18 +1,18 @@
 # 环境配置、飞书应用搭建与运维指南
 
-> **文档版本**：v1.0  
+> **文档版本**：v1.1  
 > **目标**：指导开发者从零完成本地/服务器环境准备、飞书双 Bot 配置、国内 AI/TTS 密钥申请、零代码数据查看与 7×24 稳定运行。
 
 ---
 
 ## 1. 前置运行环境
 
-| 依赖 | 最低版本 | 检查命令 | macOS 安装参考 |
+| 依赖 | 最低版本 | 检查命令 | macOS 安装 / 启用参考 |
 |---|---|---|---|
-| **Node.js** | `22.x LTS` 或以上 | `node -v` | `brew install node@22` |
-| **pnpm** | `9.x` 或以上 | `pnpm -v` | `corepack enable && corepack prepare pnpm@latest --activate` |
+| **Node.js** | `22.x LTS` 或以上 | `node -v` | `brew install node@22`（Node 22/24/26 均支持） |
+| **pnpm** | `9.x` / `10.x` | `pnpm -v` | `corepack enable pnpm`（Node 自带 Corepack 一键启用） |
 | **FFmpeg**（含 `ffprobe`） | `6.x` 或以上 | `ffmpeg -version && ffprobe -version` | `brew install ffmpeg` |
-| **飞书客户端** | `V7.49` 或以上 | 飞书「关于」页面查看 | 升级至最新版（Card 2.0 音频组件硬要求） |
+| **飞书客户端** | `V7.49` 或以上 | 飞书「关于」页面查看 | 升级至最新版（Card 2.0 音频组件与折叠面板硬要求） |
 
 > 需确认 FFmpeg 内置 `libopus` 编码器：`ffmpeg -encoders 2>/dev/null | grep libopus` 应有输出。
 
@@ -51,21 +51,19 @@
 
 ---
 
-## 3. 国内 AI 与语音服务账号准备（推荐混搭）
+## 3. 国内 AI 与语音服务账号准备
 
 | 服务 | 用途 | 申请与关键配置提示 |
 |---|---|---|
 | **DeepSeek 开放平台** | 历史/英语大纲、每日剧本、纯文本批改与自由追问 | 获取 `API Key`；Base URL 为 `https://api.deepseek.com`；模型推荐 `deepseek-chat`。 |
-| **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘）；可选同时作为 CosyVoice TTS | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；模型推荐 `qwen3.5-omni-flash` / `qwen3.8-omni-flash`。 |
-| **火山引擎语音技术（豆包 TTS，推荐）** | 中文说书与英文自然音色合成 | 控制台创建语音合成应用，获取 `AppID`、`Access Token`、`Cluster`（通常为 `volcano_tts`）与选定中英文 `voice_type`。 |
-
-> **极简备选**：若不想多维护火山引擎账号，可在 `.env` 将 `TTS_PROVIDER` 设为 `dashscope`，直接复用阿里云百炼账号的 CosyVoice / Qwen-TTS。
+| **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘） | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；模型推荐 `qwen3.5-omni-flash` / `qwen3.8-omni-flash`。 |
+| **火山引擎语音技术（豆包 TTS）** | 中文说书与英文自然音色合成（V1 唯一 TTS 实现） | 控制台创建语音合成应用，获取 `AppID`、`Access Token`、`Cluster`（默认 `volcano_tts`）与选定中英文 `voice_type`。 |
 
 ---
 
-## 4. 环境变量模板（`.env.example`）
+## 4. 环境变量契约模板（`.env.example`）
 
-所有环境变量在启动时经 `src/config.ts` 的 `Zod` Schema 严格校验，缺少必填项立即快速失败并给出明确字段报错：
+所有环境变量在启动时经 `src/config.ts` 的 `Zod` Schema 严格校验（字段命名与全仓代码 100% 一致），缺少必填项立即快速失败并给出明确字段报错：
 
 ```env
 # === 基础运行配置 ===
@@ -74,7 +72,7 @@ LOG_LEVEL=info
 TZ=Asia/Shanghai
 DATABASE_PATH=./data/lark-bot.db
 
-# === 每日定时任务（24小时制 Cron，默认亚洲/上海时区）===
+# === 每日定时任务（24小时制 Cron，默认 Asia/Shanghai 时区）===
 CRON_PREPARE=55 7 * * *
 CRON_PUSH=0 8 * * *
 
@@ -86,55 +84,50 @@ HISTORY_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ENGLISH_FEISHU_APP_ID=cli_yyyyyyyyyyyyyyyy
 ENGLISH_FEISHU_APP_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 
-# === 文本大模型（DeepSeek，OpenAI 兼容协议）===
+# === 文本大模型（DeepSeek，OpenAI 兼容 json_object 协议）===
 LLM_BASE_URL=https://api.deepseek.com
 LLM_API_KEY=sk-xxxxxxxxxxxxxxxx
 LLM_MODEL=deepseek-chat
 
-# === 原生音频多模态模型（阿里云百炼 Qwen-Omni，OpenAI 兼容协议）===
+# === 原生音频多模态模型（阿里云百炼 Qwen-Omni，强制 stream=true）===
 OMNI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 OMNI_API_KEY=sk-xxxxxxxxxxxxxxxx
 OMNI_MODEL=qwen3.5-omni-flash
 
-# === 商业 TTS 配置（volcengine | dashscope）===
-TTS_PROVIDER=volcengine
-
-# 当 TTS_PROVIDER=volcengine（火山豆包 TTS，默认推荐）
+# === 火山引擎豆包 TTS（V1 唯一 TTS 实现）===
 VOLC_TTS_APP_ID=xxxxxxxxxx
 VOLC_TTS_ACCESS_TOKEN=xxxxxxxxxxxxxxxx
 VOLC_TTS_CLUSTER=volcano_tts
 HISTORY_TTS_VOICE=zh_male_jingqiang_moon_bigtts
 ENGLISH_TTS_VOICE=en_female_amanda_mars_bigtts
-
-# 当 TTS_PROVIDER=dashscope（阿里云百炼备选）
-# DASHSCOPE_TTS_MODEL=cosyvoice-v2
-# HISTORY_TTS_VOICE=longxiaochun_v2
-# ENGLISH_TTS_VOICE=longyingmu_v2
 ```
 
 > **安全提醒**：真实 `.env` 必须加入 `.gitignore`，严禁提交至 Git 仓库。
 
 ---
 
-## 5. 本地开发与零代码数据管理
+## 5. 本地开发、真机冒烟与零代码数据管理
 
-### 5.1 常用命令规划（`package.json` scripts）
+### 5.1 标准脚本命令（`package.json` scripts）
 
 ```bash
-# 安装依赖
+# 安装依赖（package.json 已声明 pnpm.onlyBuiltDependencies 允许编译 better-sqlite3）
 pnpm install
 
 # 执行数据库结构迁移（首次启动及更新 Schema 后）
 pnpm db:migrate
 
-# 开发模式运行（TypeScript 热重载）
+# 类型检查与核心纯函数 / 状态机单元测试（离线零外部 API 依赖）
+pnpm typecheck && pnpm test
+
+# 真机外部 API 连通性冒烟校验（需配置真实 .env，实测 DeepSeek + 豆包分段 TTS 转 OPUS + Qwen-Omni 听音）
+pnpm smoke
+
+# 开发模式运行（TypeScript 热启动）
 pnpm dev
 
 # 生产构建与启动
 pnpm build && pnpm start
-
-# 运行核心纯函数与状态机测试
-pnpm test
 
 # 打开零代码数据库可视化后台（替代自研管理后台页面）
 pnpm db:studio
@@ -187,11 +180,13 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 | 现象 / 错误码 | 根本原因 | 解决方案 |
 |---|---|---|
 | 飞书发卡报错 `300220` (`audio elem don't support forward`) | Card JSON 2.0 包含 `audio` 组件但未禁用转发 | 检查卡片根节点 `config.enable_forward` 是否显式设为 `false` |
-| 飞书发卡报错 `300240` (`file_key is invalid`) | 音频不是 OPUS，或上传文件的 Bot AppID 与发卡 Bot 不一致 | 确认经 `toFeishuOpus` 转码、上传时 `file_type='opus'` 且使用同一个 Bot 实例上传与发送 |
+| 飞书发卡报错 `300240` (`file_key is invalid`) | 音频不是 OPUS，或上传文件的 Bot AppID 与发卡 Bot 不一致 | 确认经 FFmpeg 转码、`client.im.file.create` 传 `file_type='opus'` 且由同一 Bot 上传与发卡 |
 | 卡片音频显示降级占位图无法播放 | 飞书客户端版本低于 `V7.49` | 升级手机/桌面端飞书客户端至最新版本 |
 | 音频播放器进度条显示 `00:00` 或错乱 | 上传 `/im/v1/files` 时未传毫秒级 `duration` | 确认 `ffprobe` 正确返回时长并以整数毫秒传入上传接口 |
 | 点击【提交批改】提示卡片交互超时 | 回调处理器在返回响应前同步等待 LLM 批改 | 确保 `onCardAction` 仅校验参数并立即返回 Toast，耗时任务放入 `ctx.runInBackground` |
+| DeepSeek 请求返回 `400 Bad Request` | 误用了 OpenAI 专有的 `json_schema` 或 Prompt 未包含 `"json"` 单词 | 确认使用 `response_format: { type: 'json_object' }` 且 System Prompt 显式含 `"json"` 与 `z.toJSONSchema()` |
+| 火山豆包 TTS 合成长历史故事报错 | 单次请求 `text` 超过 `/api/v1/tts` 的 `1024 UTF-8 字节` 上限 | 确认已按句切分为 `≤ 240` 字符分段请求并用 FFmpeg `concat` 拼接转 OPUS |
+| 火山豆包 TTS 返回 `401` 鉴权失败 | `Authorization` Header 少了分号或 Token 过期 | 核对 Header 格式为 `Bearer; ${VOLC_TTS_ACCESS_TOKEN}`（注意分号加空格） |
 | 阿里云百炼 `Qwen-Omni` 报错不支持非流式 | 未开启 `stream: true` | 确认 `platform/ai/llm.ts` 固定传 `stream: true` 并拼接 `delta.content` |
 | 阿里云百炼 `Qwen-Omni` 报音频格式无效 | 直接传了 `.opus` 或未加 Data URI 前缀 | 确认先经 `toModelWav` 转 WAV，且 `input_audio.data` 以 `data:audio/wav;base64,` 开头 |
-| 火山豆包 TTS 返回 `401` 鉴权失败 | `Authorization` Header 少了分号或 Token 过期 | 核对 Header 格式为 `Bearer; ${VOLC_TTS_ACCESS_TOKEN}`（注意分号） |
-| 两个 Bot 收到同一条消息后重复触发 | 断线重连重放事件 | 核查 `processed_events` 幂等插入逻辑是否以 `event_id` 为主键并在业务执行前完成去重 |
+| `better-sqlite3` 启动报找不到 `.node` 绑定 | `pnpm` v10 默认拦截原生编译安装脚本 | 确认 `package.json` 含 `"pnpm": { "onlyBuiltDependencies": ["better-sqlite3"] }` 后重跑 `pnpm install` |
