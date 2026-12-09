@@ -6,7 +6,7 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 
 ## M1 · 工程骨架、配置、SQLite WAL
 
-- 文件白名单为 `package.json`、`pnpm-lock.yaml`、`tsconfig.json`、`tsconfig.build.json`、`drizzle.config.ts`、`.gitignore`、`.env.example`、`src/config.ts`、`src/platform/{logger,db}.ts`、`src/capabilities/learning/schema.ts`、`drizzle/**`、`tests/platform/db-and-config.test.ts`、`tests/architecture.test.ts`。
+- 文件白名单为 `package.json`、`pnpm-lock.yaml`、`tsconfig.json`、`tsconfig.build.json`、`drizzle.config.ts`、`.gitignore`、`.env.example`、`src/config.ts`、`src/platform/{logger,db}.ts`、`src/capabilities/learning/schema.ts`、`scripts/db-migrate.ts`、`drizzle/**`、`tests/platform/db-and-config.test.ts`、`tests/architecture.test.ts`。
 - 门禁覆盖必填环境变量、非法每日 Cron、**临时文件 SQLite** 的 `PRAGMA journal_mode = wal`、共用迁移源生成 5 张应用表、单活跃轨道索引、消息幂等与架构规则。测试结束清理临时目录。
 
 ## M2 · 平台外部适配器
