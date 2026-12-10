@@ -5,9 +5,8 @@ import { concatMp3SegmentsToOpus } from "./audio.js";
 import type { AiClient } from "./types.js";
 
 export interface VolcTtsConfig {
-  readonly appId: string;
-  readonly accessToken: string;
-  readonly cluster: string;
+  readonly apiKey: string;
+  readonly resourceId: string;
 }
 
 const splitBoundaries = [/(?<=[。！？.!?\n])|(?<=\r)(?!\n)/u, /(?<=[，、；,; \t])/u];
@@ -46,21 +45,32 @@ export function splitTextIntoTtsChunks(text: string, maxChars = 240): string[] {
 }
 
 export function createVolcTts(
-  { appId, accessToken, cluster }: VolcTtsConfig,
+  { apiKey, resourceId }: VolcTtsConfig,
   fetchAudio: typeof fetch = fetch,
 ): AiClient["synthesizeFeishuOpus"] {
   return async (text, voice, workDir) => {
     const segmentNames: string[] = [];
     for (const chunk of splitTextIntoTtsChunks(text)) {
-      const response = await fetchAudio("https://openspeech.bytedance.com/api/v1/tts", {
+      const response = await fetchAudio("https://openspeech.bytedance.com/api/v3/tts/unidirectional", {
         method: "POST",
-        headers: { Authorization: `Bearer;${accessToken}`, "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Api-Key": apiKey,
+          "X-Api-Resource-Id": resourceId,
+          "X-Api-Request-Id": randomUUID(),
+        },
         signal: AbortSignal.timeout(120_000),
         body: JSON.stringify({
-          app: { appid: appId, token: accessToken, cluster },
           user: { uid: "lark-bot" },
-          audio: { voice_type: voice.voiceType, encoding: "mp3", speed_ratio: voice.speedRatio },
-          request: { reqid: randomUUID(), text: chunk, text_type: "plain", operation: "query" },
+          req_params: {
+            text: chunk,
+            speaker: voice.voiceType,
+            audio_params: {
+              format: "mp3",
+              sample_rate: 24000,
+              speech_rate: Math.round((voice.speedRatio - 1) * 100),
+            },
+          },
         }),
       });
       if (response.status !== 200) {
@@ -68,22 +78,34 @@ export function createVolcTts(
         throw new Error(`Volcengine TTS returned HTTP ${response.status}`);
       }
 
-      const result = await response.json();
-      if (typeof result !== "object" || result === null || !("code" in result)) {
-        throw new Error("Volcengine TTS returned no response code");
+      const audioFrames: Buffer[] = [];
+      let finished = false;
+      for (const line of (await response.text()).split(/\r?\n/u)) {
+        if (!line.trim()) continue;
+        const result: unknown = JSON.parse(line);
+        if (typeof result !== "object" || result === null || !("code" in result) || typeof result.code !== "number") {
+          throw new Error("Volcengine TTS returned no numeric response code");
+        }
+        if (result.code === 20000000) {
+          finished = true;
+          break;
+        }
+        if (result.code !== 0) {
+          throw new Error(`Volcengine TTS returned code ${String(result.code)}`);
+        }
+        const data = "data" in result ? result.data : undefined;
+        if (typeof data !== "string" || !data) continue;
+
+        const audio = Buffer.from(data, "base64");
+        const encoded = audio.toString("base64");
+        if (!audio.length || (data !== encoded && data !== encoded.replace(/=+$/u, ""))) {
+          throw new Error("Volcengine TTS returned invalid Base64 audio");
+        }
+        audioFrames.push(audio);
       }
-      if (result.code !== 3000) {
-        throw new Error(`Volcengine TTS returned code ${String(result.code)}`);
-      }
-      const data = "data" in result ? result.data : undefined;
-      if (typeof data !== "string" || !data) {
-        throw new Error("Volcengine TTS returned no Base64 audio");
-      }
-      const audio = Buffer.from(data, "base64");
-      const encoded = audio.toString("base64");
-      if (!audio.length || (data !== encoded && data !== encoded.replace(/=+$/u, ""))) {
-        throw new Error("Volcengine TTS returned invalid Base64 audio");
-      }
+      if (!finished) throw new Error("Volcengine TTS stream ended without a completion frame");
+      const audio = Buffer.concat(audioFrames);
+      if (!audio.length) throw new Error("Volcengine TTS returned no Base64 audio");
 
       const segmentName = `seg-${segmentNames.length}.mp3`;
       await writeFile(join(workDir, segmentName), audio);

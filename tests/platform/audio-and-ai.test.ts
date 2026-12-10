@@ -14,16 +14,16 @@ const exec = promisify(execFile);
 const config = {
   llm: { baseURL: "https://deepseek.test/v1", apiKey: "deepseek-test-key", model: "deepseek-flash" },
   omni: { baseURL: "https://omni.test/v1", apiKey: "omni-test-key", model: "qwen3.5-omni-flash" },
-  volcTts: { appId: "test-app", accessToken: "tts-test-token", cluster: "test-cluster" },
+  volcTts: { apiKey: "tts-test-key", resourceId: "seed-tts-2.0" },
 };
 const voice = { voiceType: "test-voice", speedRatio: 0.95 };
 const prompt = { system: "Grade the response.", user: "Check the answer.", temperature: 0.2 };
 const scoreSchema = z.object({ score: z.number().int() });
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
-async function makeTone(path: string, frequency: number): Promise<Buffer> {
+async function makeTone(path: string, frequency: number, sampleRate = 16000): Promise<Buffer> {
   await exec("ffmpeg", [
-    "-y", "-f", "lavfi", "-i", `sine=frequency=${frequency}:duration=0.08`, "-ar", "16000", "-ac", "1", path,
+    "-y", "-f", "lavfi", "-i", `sine=frequency=${frequency}:duration=0.08`, "-ar", String(sampleRate), "-ac", "1", path,
   ]);
   return readFile(path);
 }
@@ -85,7 +85,7 @@ test("TTS drops whitespace-only chunks at character and byte limits", () => {
   }
 });
 
-test("Volcengine request protocol and real FFmpeg MP3 → OPUS → WAV round trip", async () => {
+test("Volcengine V3 request protocol and real FFmpeg MP3 → OPUS → WAV round trip", async () => {
   const textParts = [`${"中".repeat(239)}。`, "结束。"];
   const requestIds: string[] = [];
   const audioSegments: Buffer[] = [];
@@ -93,34 +93,48 @@ test("Volcengine request protocol and real FFmpeg MP3 → OPUS → WAV round tri
     fetch: async (input, init) => {
       const index = requestIds.length;
       const request = new Request(input, init);
-      assert.equal(request.url, "https://openspeech.bytedance.com/api/v1/tts");
+      assert.equal(request.url, "https://openspeech.bytedance.com/api/v3/tts/unidirectional");
       assert.equal(request.method, "POST");
-      assert.equal(request.headers.get("Authorization"), `Bearer;${config.volcTts.accessToken}`);
       assert.equal(request.headers.get("Content-Type"), "application/json");
-      const body = await request.json() as { request: { reqid: string } };
-      assert.match(body.request.reqid, uuid);
-      assert.deepEqual(body, {
-        app: { appid: config.volcTts.appId, token: config.volcTts.accessToken, cluster: config.volcTts.cluster },
+      assert.equal(request.headers.get("X-Api-Key"), config.volcTts.apiKey);
+      assert.equal(request.headers.get("X-Api-Resource-Id"), config.volcTts.resourceId);
+      const requestId = request.headers.get("X-Api-Request-Id");
+      assert.ok(requestId);
+      assert.match(requestId, uuid);
+      assert.deepEqual(await request.json(), {
         user: { uid: "lark-bot" },
-        audio: { voice_type: voice.voiceType, encoding: "mp3", speed_ratio: voice.speedRatio },
-        request: { reqid: body.request.reqid, text: textParts[index], text_type: "plain", operation: "query" },
+        req_params: {
+          text: textParts[index],
+          speaker: voice.voiceType,
+          audio_params: { format: "mp3", sample_rate: 24000, speech_rate: -5 },
+        },
       });
-      requestIds.push(body.request.reqid);
+      requestIds.push(requestId);
       const mp3 = audioSegments[index];
       assert.ok(mp3);
-      return Response.json({ code: 3000, data: mp3.toString("base64") });
+      return new Response([
+        JSON.stringify({ code: 0, data: mp3.subarray(0, 100).toString("base64") }),
+        "",
+        JSON.stringify({ code: 0, data: null, sentence: { text: textParts[index] } }),
+        JSON.stringify({ code: 0, sentence: { text: textParts[index] } }),
+        JSON.stringify({ code: 0, data: mp3.subarray(100).toString("base64").replace(/=+$/u, "") }),
+        JSON.stringify({ code: 20000000, data: null }),
+      ].join(index === 0 ? "\r\n" : "\n"));
     },
   });
 
   const workDir = await ai.withTempWorkDir(async (dir) => {
     assert.equal(dirname(dir), join(tmpdir(), "lark-bot"));
-    audioSegments.push(await makeTone(join(dir, "source-a.mp3"), 440));
-    audioSegments.push(await makeTone(join(dir, "source-b.mp3"), 660));
+    audioSegments.push(await makeTone(join(dir, "source-a.mp3"), 440, 24000));
+    audioSegments.push(await makeTone(join(dir, "source-b.mp3"), 660, 24000));
 
     const { opusPath, durationMs } = await ai.synthesizeFeishuOpus(textParts.join(""), voice, dir);
     assert.equal(dirname(opusPath), dir);
     assert.ok(Number.isInteger(durationMs) && durationMs > 0);
     assert.ok((await readFile(opusPath)).length > 0);
+    for (const [index, mp3] of audioSegments.entries()) {
+      assert.deepEqual(await readFile(join(dir, `seg-${index}.mp3`)), mp3);
+    }
     assert.equal(await readFile(join(dir, "list.txt"), "utf8"), "file 'seg-0.mp3'\nfile 'seg-1.mp3'\n");
     const opus = await probeAudio(opusPath);
     assert.equal(opus.codec_name, "opus");
@@ -156,13 +170,19 @@ test("withTempWorkDir recursively cleans all files after the consumer throws", a
   await assert.rejects(access(workDir), { code: "ENOENT" });
 });
 
-test("Volcengine rejects HTTP failures, non-success codes, and missing or malformed audio before writing files", async () => {
+test("Volcengine V3 rejects HTTP and NDJSON failures before writing files", async () => {
+  let cancelled = false;
+  const unavailable = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 503 });
   const cases = [
-    { response: Response.json({ code: 3000, data: "YQ==" }, { status: 201 }), error: /HTTP 201/u },
-    { response: new Response("Service unavailable", { status: 503 }), error: /HTTP 503/u },
-    { response: Response.json({ code: 3001, data: "YQ==" }), error: /code 3001/u },
-    { response: Response.json({ code: 3000, data: "" }), error: /no Base64 audio/u },
-    { response: Response.json({ code: 3000, data: "YQ==!" }), error: /invalid Base64 audio/u },
+    { response: new Response('{"code":20000000}', { status: 201 }), error: /HTTP 201/u },
+    { response: unavailable, error: /HTTP 503/u },
+    { response: new Response('{"code":0,"data":"YQ=="}\n{"code":45000000}'), error: /code 45000000/u },
+    { response: new Response('{"code":0,"data":"YQ=="}'), error: /without a completion frame/u },
+    { response: new Response('{"code":0,"data":""}\n{"code":20000000}'), error: /no Base64 audio/u },
+    { response: new Response('{"code":0,"data":"YQ==!"}\n{"code":20000000}'), error: /invalid Base64 audio/u },
+    { response: new Response('{"code":"0","data":"YQ=="}'), error: /no numeric response code/u },
+    { response: new Response("null"), error: /no numeric response code/u },
+    { response: new Response('{"code":'), error: SyntaxError },
   ];
   for (const { response, error } of cases) {
     const ai = createAiClient(config, { fetch: async () => response });
@@ -171,6 +191,7 @@ test("Volcengine rejects HTTP failures, non-success codes, and missing or malfor
       assert.deepEqual(await readdir(dir), []);
     });
   }
+  assert.ok(cancelled);
 });
 
 type CompletionRequest = OpenAI.ChatCompletionCreateParams & { thinking?: { type: string } };

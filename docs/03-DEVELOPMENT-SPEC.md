@@ -528,19 +528,25 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 
 ### 4.2 火山豆包 TTS 与 FFmpeg
 
-1. `splitTextIntoTtsChunks(text, maxChars = 240)` 用两项上限判断单段：Unicode 码点数 ≤ `maxChars` 且 `Buffer.byteLength(chunk, 'utf8') <= 900`，保持在接口的 1024 UTF-8 字节以内。先按句末标点与换行分段、贪心合并相邻短段；过长单句按逗号、顿号、空格二次切分并合并；仍超限的连续串用 `Array.from` 按码点硬切。各级合并同时满足两项上限并保留原文顺序。
-2. `POST https://openspeech.bytedance.com/api/v1/tts`。请求头为 `Authorization: Bearer;${token}`（分号后无空格）与 `Content-Type: application/json`。`token`、`appId`、`cluster` 从装配入口注入。Body 如下。 [豆包语音 HTTP 非流式协议](https://docs.volcengine.com/docs/doubao-voice/http-interface-one-time-composition-non-streaming?lang=zh)
+1. `splitTextIntoTtsChunks(text, maxChars = 240)` 将每段限制在 `maxChars` 个 Unicode 码点、900 个 UTF-8 字节以内。先按句末标点与换行分段并合并相邻短段，再按逗号、顿号、空格拆分过长单句。仍超限的连续串用 `Array.from` 按码点硬切。各级合并同时满足两项上限并保留原文顺序。
+2. 每段向 `https://openspeech.bytedance.com/api/v3/tts/unidirectional` 发送 POST 请求，超时 120 秒。请求头包含 `Content-Type: application/json`、`X-Api-Key`、`X-Api-Resource-Id` 和独立 UUID `X-Api-Request-Id`。资源 ID 默认 `seed-tts-2.0`，音色须与资源匹配。`speech_rate` 的协议范围为 `[-50, 100]`，对应 0.5 到 2 倍速。 [豆包语音 V3 HTTP Chunked 单向流式协议](https://docs.volcengine.com/docs/doubao-voice/http-chunked-sse-unidirectional-streaming-v3?lang=zh)
 
    ```ts
    {
-     app: { appid: appId, token, cluster },
      user: { uid: 'lark-bot' },
-     audio: { voice_type: voice.voiceType, encoding: 'mp3', speed_ratio: voice.speedRatio },
-     request: { reqid: randomUUID(), text: chunk, text_type: 'plain', operation: 'query' },
+     req_params: {
+       text: chunk,
+       speaker: voice.voiceType,
+       audio_params: {
+         format: 'mp3',
+         sample_rate: 24000,
+         speech_rate: Math.round((voice.speedRatio - 1) * 100),
+       },
+     },
    }
    ```
 
-   判定 HTTP 200、`code === 3000` 和非空 Base64 音频数据才写入 `seg-0.mp3` 等分段文件。失败抛出外部协议错误。
+   HTTP 状态必须为 200，其他状态取消响应体并抛错。响应文本按 NDJSON 逐行解析，跳过空行，每帧须为带数字 `code` 的对象。`code === 0` 时，严格校验并解码非空 Base64 音频，按帧顺序追加字节，跳过 `data` 为 `null` 或缺失的元数据帧。收到 `code === 20000000` 结束帧且拼接音频非空后，写入 `seg-0.mp3` 等分段文件。其他状态码、无效帧、空音频或缺少结束帧均抛错。
 
 3. 用 `node:child_process` 的 `execFile` 和参数数组启动 FFmpeg、ffprobe。下列命令用占位路径表示。拼接清单与各分段在同一目录，使用相对文件名，例如 `file 'seg-0.mp3'`。
 

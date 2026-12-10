@@ -59,7 +59,7 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 |---|---|---|
 | **DeepSeek 开放平台** | 历史/英语大纲、每日剧本、纯文本批改与自由追问 | 获取 `API Key`；Base URL 为 `https://api.deepseek.com`；默认 `deepseek-flash`，可按账号模型列表改用 `deepseek-v4-pro` 等兼容模型。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
 | **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘） | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；使用支持多段音频的 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。 |
-| **火山引擎语音技术（豆包 TTS）** | 中文说书与英文自然音色合成（V1 唯一 TTS 实现） | 控制台创建语音合成应用，获取 `AppID`、`Access Token`、`Cluster`（默认 `volcano_tts`）与选定中英文 `voice_type`。 |
+| **火山引擎豆包语音合成 2.0** | 中文说书与英文自然音色合成（V3 HTTP Chunked） | 在新版豆包语音控制台开通语音合成 2.0，从 API Key 管理获取密钥，从音色库选择与 `seed-tts-2.0` 资源匹配的中英文音色。 [火山引擎接口参考](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) |
 
 ---
 
@@ -94,12 +94,11 @@ OMNI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 OMNI_API_KEY=sk-xxxxxxxxxxxxxxxx
 OMNI_MODEL=qwen3.5-omni-flash
 
-# === 火山引擎豆包 TTS（V1 唯一 TTS 实现）===
-VOLC_TTS_APP_ID=xxxxxxxxxx
-VOLC_TTS_ACCESS_TOKEN=xxxxxxxxxxxxxxxx
-VOLC_TTS_CLUSTER=volcano_tts
-HISTORY_TTS_VOICE=zh_male_jingqiang_moon_bigtts
-ENGLISH_TTS_VOICE=en_female_amanda_mars_bigtts
+# === 火山引擎豆包语音合成 2.0（V3 HTTP Chunked）===
+VOLC_TTS_API_KEY=xxxxxxxxxxxxxxxx
+VOLC_TTS_RESOURCE_ID=seed-tts-2.0
+HISTORY_TTS_VOICE=zh_male_m191_uranus_bigtts
+ENGLISH_TTS_VOICE=en_female_dacey_uranus_bigtts
 ```
 
 > 每日推送在指定时刻启动生成并发卡。进程就绪后巡检一次，运行期每 15 分钟补跑。请将含密钥的真实 `.env` 保留在本机，按 `.gitignore` 排除。
@@ -186,8 +185,9 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 | 音频播放器进度条显示 `00:00` 或错乱 | 上传或卡片音频元素的 `duration` 缺失或单位错误 | 将 `ffprobe` 秒数换算为正整数毫秒，同时用于上传参数和卡片元素 |
 | 点击【提交批改】提示卡片交互超时 | 回调处理器在返回响应前同步等待 LLM 批改 | 确保 `onCardAction` 仅校验参数并立即返回 Toast，耗时任务放入 `ctx.runInBackground` |
 | DeepSeek 请求返回 `400 Bad Request` | 误用了 OpenAI 专有的 `json_schema` 或 Prompt 未包含 `"json"` 单词 | 确认使用 `response_format: { type: 'json_object' }` 且 System Prompt 显式含 `"json"` 与 `z.toJSONSchema()` |
-| 火山豆包 TTS 合成长历史故事报错 | 单次请求 `text` 超过接口字节上限 | 检查三级切分后每段 ≤240 个 Unicode 码点且 ≤900 UTF-8 字节，再用 FFmpeg 拼接转 OPUS |
-| 火山豆包 TTS 返回 `401` 鉴权失败 | `Authorization` Header 少了分号或 Token 过期 | 核对 Header 格式为 `Bearer;${token}`（分号后无空格，使用 `VOLC_TTS_ACCESS_TOKEN` 的实际值） |
+| 火山豆包 TTS 返回 `40402003` | 单次请求的 `req_params.text` 超长 | 检查三级切分后每段 ≤240 个 Unicode 码点且 ≤900 UTF-8 字节，再用 FFmpeg 拼接转 OPUS |
+| 火山豆包 TTS 返回 HTTP `401` | `X-Api-Key` 缺失或无效 | 核对 `VOLC_TTS_API_KEY` 为新版豆包语音控制台签发的有效 API Key |
+| 火山豆包 TTS 返回 `45000000` | 音色 ID 有误或未获得该音色的使用权限 | 核对账户已开通 `VOLC_TTS_RESOURCE_ID` 对应资源，且 `HISTORY_TTS_VOICE`、`ENGLISH_TTS_VOICE` 选用了该资源下已授权的音色 |
 | 阿里云百炼 `Qwen-Omni` 流式设置错误 | 未开启 `stream: true` | 确认 `platform/ai/llm.ts` 固定传 `stream: true` 并拼接 `delta.content` |
 | 阿里云百炼 `Qwen-Omni` 报音频格式无效 | 直接传了 `.opus` 或未加 Data URI 前缀 | 确认在临时目录内用 `convertOpusToWav` 转 WAV，且 `input_audio.data` 以 `data:audio/wav;base64,` 开头 |
 | `better-sqlite3` 启动报找不到 `.node` 绑定 | `pnpm` v10 默认拦截原生编译安装脚本 | 确认 `package.json` 含 `"pnpm": { "onlyBuiltDependencies": ["better-sqlite3"] }` 后重跑 `pnpm install` |

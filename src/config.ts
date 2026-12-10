@@ -30,11 +30,10 @@ const appSchema = databaseSchema.extend({
   OMNI_BASE_URL: httpUrl.default("https://dashscope.aliyuncs.com/compatible-mode/v1"),
   OMNI_API_KEY: nonBlank,
   OMNI_MODEL: nonBlank.default("qwen3.5-omni-flash"),
-  VOLC_TTS_APP_ID: nonBlank,
-  VOLC_TTS_ACCESS_TOKEN: nonBlank,
-  VOLC_TTS_CLUSTER: nonBlank.default("volcano_tts"),
-  HISTORY_TTS_VOICE: nonBlank.default("zh_male_jingqiang_moon_bigtts"),
-  ENGLISH_TTS_VOICE: nonBlank.default("en_female_amanda_mars_bigtts"),
+  VOLC_TTS_API_KEY: nonBlank,
+  VOLC_TTS_RESOURCE_ID: nonBlank.default("seed-tts-2.0"),
+  HISTORY_TTS_VOICE: nonBlank.default("zh_male_m191_uranus_bigtts"),
+  ENGLISH_TTS_VOICE: nonBlank.default("en_female_dacey_uranus_bigtts"),
 });
 
 function readEnv(): NodeJS.ProcessEnv {
@@ -68,9 +67,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = readEnv()) {
     llm: { baseURL: app.LLM_BASE_URL, apiKey: app.LLM_API_KEY, model: app.LLM_MODEL },
     omni: { baseURL: app.OMNI_BASE_URL, apiKey: app.OMNI_API_KEY, model: app.OMNI_MODEL },
     volcTts: {
-      appId: app.VOLC_TTS_APP_ID,
-      accessToken: app.VOLC_TTS_ACCESS_TOKEN,
-      cluster: app.VOLC_TTS_CLUSTER,
+      apiKey: app.VOLC_TTS_API_KEY,
+      resourceId: app.VOLC_TTS_RESOURCE_ID,
     },
   };
 }

@@ -19,8 +19,7 @@ const requiredEnv = {
   ENGLISH_FEISHU_APP_SECRET: "english-test-secret",
   LLM_API_KEY: "llm-test-key",
   OMNI_API_KEY: "omni-test-key",
-  VOLC_TTS_APP_ID: "tts-test-id",
-  VOLC_TTS_ACCESS_TOKEN: "tts-test-token",
+  VOLC_TTS_API_KEY: "tts-test-key",
 };
 
 test("reports missing credentials and invalid database paths together by variable name", () => {
@@ -32,6 +31,16 @@ test("reports missing credentials and invalid database paths together by variabl
   });
   assert.throws(() => loadConfig({ ...requiredEnv, OMNI_API_KEY: "  " }), /OMNI_API_KEY/);
   assert.throws(() => loadConfig({ ...requiredEnv, LLM_BASE_URL: "ftp://example.com" }), /LLM_BASE_URL/);
+});
+
+test("uses the Volcengine 2.0 resource and speaker defaults and validates credentials", () => {
+  const config = loadConfig(requiredEnv);
+  assert.deepEqual(config.volcTts, { apiKey: "tts-test-key", resourceId: "seed-tts-2.0" });
+  assert.equal(config.bots.history.voiceType, "zh_male_m191_uranus_bigtts");
+  assert.equal(config.bots.english.voiceType, "en_female_dacey_uranus_bigtts");
+  assert.equal(loadConfig({ ...requiredEnv, VOLC_TTS_RESOURCE_ID: " seed-icl-2.0 " }).volcTts.resourceId, "seed-icl-2.0");
+  assert.throws(() => loadConfig({ ...requiredEnv, VOLC_TTS_API_KEY: "  " }), /VOLC_TTS_API_KEY/);
+  assert.throws(() => loadConfig({ ...requiredEnv, VOLC_TTS_RESOURCE_ID: "  " }), /VOLC_TTS_RESOURCE_ID/);
 });
 
 test("allows only a single daily cron at a concrete minute and hour", () => {
