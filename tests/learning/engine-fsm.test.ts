@@ -75,6 +75,7 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
     uploads: [] as { fileKey: string; durationMs: number }[], voices: [] as number[], downloads: [] as string[],
     texts: [] as { chatId: string; text: string }[],
     attempts: [] as CardSend[], sent: [] as CardSend[], failures: [] as { name: string; err: unknown; chatId?: string }[],
+    warnings: [] as Record<string, unknown>[],
   };
   const controls = {
     beforeAI: (_prompt: PromptSpec): void | Promise<void> => {},
@@ -208,7 +209,10 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
   };
   const inFlight = new Set<Promise<void>>();
   const ctx: PlatformContext = {
-    botId, db, ai, feishu, logger: pino({ level: "silent" }),
+    botId, db, ai, feishu,
+    logger: pino({ level: "warn", base: null, timestamp: false }, {
+      write(line) { traces.warnings.push(JSON.parse(line)); },
+    }),
     runInBackground(name, fn, chatId) {
       const work = Promise.resolve().then(fn).catch((err: unknown) => {
         traces.failures.push({ name, err, ...(chatId ? { chatId } : {}) });
@@ -293,18 +297,47 @@ test("binds on /start or a first /topic and rejects a different user or chat for
 
   await h.message("/now");
   const id = h.episodes()[0]!.id;
+  const textCount = h.traces.texts.length;
+  const cardCount = h.traces.attempts.length;
   for (const outsider of [{ ...owner, openId: "another-user" }, { ...owner, chatId: "another-chat" }]) {
-    await h.message("/topic 不该切换", outsider);
-    assert.match(h.lastText()!, /已绑定其他用户或会话/);
-    await h.message("不接受的作答", outsider);
-    assert.match(h.lastText()!, /已绑定其他用户或会话/);
+    for (const text of ["/topic 不该切换", "不接受的作答"]) {
+      const msg = h.textMsg(text, outsider);
+      await h.receive(msg);
+      assert.deepEqual(h.traces.warnings.at(-1), {
+        level: 40, ...outsider, messageId: msg.messageId, msg: "Ignored message from unbound user or chat",
+      });
+    }
     const response = await h.action({ action: "skip_episode", episodeId: id }, outsider);
     assert.equal(response.toast?.type, "error");
     assert.match(response.toast!.content, /已绑定/);
+    assert.deepEqual(h.traces.warnings.at(-1), {
+      level: 40, ...outsider, messageId: "old-card", msg: "Rejected card action from unbound user or chat",
+    });
   }
+  assert.equal(h.traces.texts.length, textCount);
+  assert.equal(h.traces.attempts.length, cardCount);
   assert.equal(h.tracks().length, 1);
   assert.equal(h.submissions().length, 0);
   assert.equal(h.episodes()[0]!.status, "pushed");
+});
+
+test("invalid first commands produce errors without calling the model or claiming the binding", async (t) => {
+  const h = harness(t);
+  const outsider = { chatId: "other-chat", openId: "other-user" };
+  for (const [command, expected] of [["/topic", /请发送 \/topic/], ["/unknown", /未知命令/]] as const) {
+    await h.message(command, outsider);
+    assert.match(h.lastText()!, expected);
+    assert.deepEqual(h.traces.structured, []);
+    assert.deepEqual(h.traces.asks, []);
+    assert.deepEqual(h.tracks(), []);
+    assert.deepEqual(h.episodes(), []);
+  }
+
+  await h.message("/topic 指定专题");
+  assert.deepEqual(h.traces.outlines, [{ topic: "指定专题", level: null }]);
+  assert.equal(h.traces.structured.length, 1);
+  assert.deepEqual(h.tracks().map(({ topic, openId, chatId }) => ({ topic, openId, chatId })),
+    [{ topic: "指定专题", ...owner }]);
 });
 
 test("binds on ordinary first messages and keeps command errors out of submissions", async (t) => {

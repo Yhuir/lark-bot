@@ -314,10 +314,14 @@ export function createLearningPlugin(
 
       let track = repo.activeTrack() ?? repo.latestTrack();
       if (track && !owns(track, msg)) {
-        await reply(wrongOwner);
+        ctx.logger.warn({ openId: msg.openId, chatId: msg.chatId, messageId: msg.messageId }, "Ignored message from unbound user or chat");
         return;
       }
       const command = msg.kind === "text" ? parseLearningCommand(msg.text) : null;
+      if (command?.kind === "invalid") {
+        await reply(command.reason);
+        return;
+      }
       if (!track || command?.kind === "topic") {
         if (gradingEpisodeIds.size || transition) {
           await reply(gradingEpisodeIds.size ? busyGrading : busyDelivery);
@@ -332,9 +336,6 @@ export function createLearningPlugin(
 
       const blocking = track.status === "active" ? repo.blockingEpisode(track.id) : undefined;
       switch (command?.kind) {
-        case "invalid":
-          await reply(command.reason);
-          return;
         case "start":
           await reply(welcome(track));
           return;
@@ -388,7 +389,13 @@ export function createLearningPlugin(
     async onCardAction(ctx, action) {
       const repo = new LearningRepository(ctx.db, ctx.botId);
       const track = repo.activeTrack() ?? repo.latestTrack();
-      if (!track || !owns(track, action)) return toast("error", wrongOwner);
+      if (!track || !owns(track, action)) {
+        ctx.logger.warn(
+          { openId: action.openId, chatId: action.chatId, messageId: action.messageId },
+          "Rejected card action from unbound user or chat",
+        );
+        return toast("error", wrongOwner);
+      }
 
       const value = action.value;
       if (value.action === "confirm_level_up") {
