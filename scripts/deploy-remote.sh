@@ -5,7 +5,7 @@ usage() {
   cat <<'HELP'
 Usage: deploy-remote.sh [--push] [--install]
   --push     Push the clean local deployment branch before connecting.
-  --install  Install or update NSSM configuration using the server checkout.
+  --install  Install or update NSSM configuration after syncing the local branch.
   -h, --help Show this help.
 Set DEPLOY_SSH_HOST and DEPLOY_REMOTE_DIR in the environment or .deploy.local.env.
 HELP
@@ -48,10 +48,14 @@ fi
 service=${DEPLOY_SERVICE_NAME:-LarkBot}
 branch=${DEPLOY_BRANCH:-main}
 script="${DEPLOY_REMOTE_DIR%\\}\\scripts\\deploy-win.ps1"
+git show-ref --verify --quiet "refs/heads/$branch" || fail "Local branch $branch does not exist."
+tmp_bundle=$(mktemp "${TMPDIR:-/tmp}/lark-bot-deploy.XXXXXXXX")
+trap 'rm -f -- "$tmp_bundle"' EXIT
+remote_bundle=".${tmp_bundle##*/}.bundle"
 
 # Double quotes preserve spaces in Windows OpenSSH (cmd.exe). Reject characters
 # expanded by cmd or PowerShell even inside quotes, and embedded quote delimiters.
-for value in "$script" "$service" "$branch"; do
+for value in "$script" "$service" "$branch" "$remote_bundle"; do
   case "$value" in
     *[\"\%\!\$\`]*|*[[:cntrl:]]*) fail 'Unsupported quote, shell expansion or control character in remote argument.' ;;
   esac
@@ -72,6 +76,9 @@ if "$push"; then
   git push origin "$branch"
 fi
 
-command="powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\" -ServiceName \"$service\" -Branch \"$branch\""
+git bundle create "$tmp_bundle" "refs/heads/$branch"
+scp "${ssh_args[@]}" -- "$tmp_bundle" "$DEPLOY_SSH_HOST:$remote_bundle"
+
+command="powershell -NoProfile -ExecutionPolicy Bypass -File \"$script\" -ServiceName \"$service\" -Branch \"$branch\" -BundlePath \"$remote_bundle\""
 if "$install"; then command+=' -Install'; fi
-exec ssh "${ssh_args[@]}" -- "$DEPLOY_SSH_HOST" "$command"
+ssh "${ssh_args[@]}" -- "$DEPLOY_SSH_HOST" "$command"

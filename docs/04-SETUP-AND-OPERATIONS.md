@@ -190,7 +190,7 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 
 ### 6.3 Windows 服务器（NSSM）长期托管与 Mac SSH 一键部署
 
-**首次准备。** 在 Windows 上启用 OpenSSH Server，为部署账户配置密钥登录、服务管理权限和对 Git `origin` 的非交互读取权限。在固定目录检出目标分支，按第 4 节准备仓库根目录的 `.env`，使用 `LOG_LEVEL=info`（或 `debug`、`trace`）让就绪消息写入日志。安装 Git、Node.js 22+、项目锁定版本的 pnpm、FFmpeg（含 ffprobe）和 NSSM，并将工具目录加入 PATH。服务默认以 LocalSystem 运行，该账户需要读取程序和配置、执行 Node 和 FFmpeg，并能写入数据与日志目录。部署账户和服务使用的工具目录应仅允许受信任的管理员或部署账户写入。 [NSSM 命令参考](https://nssm.cc/commands)
+**首次准备。** 在 Windows 上启用 OpenSSH Server，为部署账户配置密钥登录和服务管理权限。在固定目录检出目标分支，按第 4 节准备仓库根目录的 `.env`，使用 `LOG_LEVEL=info`（或 `debug`、`trace`）让就绪消息写入日志。安装 Git、Node.js 22+、项目锁定版本的 pnpm、FFmpeg（含 ffprobe）和 NSSM，并将工具目录加入 PATH。服务默认以 LocalSystem 运行，该账户需要读取程序和配置、执行 Node 和 FFmpeg，并能写入数据与日志目录。部署账户和服务使用的工具目录应仅允许受信任的管理员或部署账户写入。 [NSSM 命令参考](https://nssm.cc/commands)
 
 在 Windows 仓库根目录的管理员 PowerShell 中运行以下命令，即可按当前检出的代码安装服务。已有服务时，`-Install` 会重新应用配置。首次运行前请关闭同目录中手工启动的 Bot 进程，确保数据库只有服务在使用。
 
@@ -198,7 +198,7 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\deploy-win.ps1" -Install
 ```
 
-**从 Mac 或 Linux 触发。** 先核实服务器主机密钥并保存到 SSH 的 known_hosts。在本地仓库根目录创建 `.deploy.local.env`，按 Bash 赋值格式填写。文件只保存在本机，已导出的同名环境变量优先。下列主机、目录和密钥名均为示例。
+**从 Mac 或 Linux 触发。** 首次使用前，确认服务器已检出支持 `-BundlePath` 的部署脚本。`pnpm deploy:win` 将本地目标分支已提交的版本打成 Git bundle，通过 SSH 传至远端用户目录，Windows 从该文件快进同步，无需直连 GitHub。先核实服务器主机密钥并保存到 SSH 的 known_hosts。在本地仓库根目录创建 `.deploy.local.env`，按 Bash 赋值格式填写。文件只保存在本机，已导出的同名环境变量优先。下列主机、目录和密钥名均为示例。
 
 ```bash
 DEPLOY_SSH_HOST='user@host.example'
@@ -211,8 +211,8 @@ DEPLOY_BRANCH='main'
 
 | 本地命令 | 服务器上的操作 |
 |---|---|
-| `pnpm deploy:win -- --install` | 与 Windows 本机的 `-Install` 等效，使用服务器当前检出的版本注册或更新服务。 |
-| `pnpm deploy:win` | 确认服务存在、工作区干净且处于目标分支，从 `origin` 快进拉取后部署。 |
+| `pnpm deploy:win -- --install` | 从 bundle 快进同步目标分支，再注册或更新服务。 |
+| `pnpm deploy:win` | 确认服务存在、工作区干净且处于目标分支，从 bundle 快进同步后部署。 |
 | `pnpm deploy:win -- --push` | 先确认本地工作区干净且处于目标分支，推送成功后再触发服务器日常更新。 |
 
 每次只运行一次部署。脚本先安装锁定依赖、构建并检查 `dist\main.js`，成功后才请求停服。NSSM 给 Node 18 秒处理控制台停止信号。服务停止后，脚本将 `data\*.db` 与残留的 WAL、SHM 文件备份到 `backups\yyyyMMdd-HHmmss\`，默认按修改时间保留最近 7 份。在 Windows 本机运行脚本时可用 `-BackupKeep` 指定保留份数。使用自定义数据库目录时另按 6.2 节备份。

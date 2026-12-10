@@ -4,7 +4,8 @@ param(
     [switch]$Install,
     [string]$ServiceName = "LarkBot",
     [string]$Branch = "main",
-    [int]$BackupKeep = 7
+    [int]$BackupKeep = 7,
+    [string]$BundlePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,34 +76,50 @@ function Read-StartupLog($Baseline) {
     $text.ToString()
 }
 
-if ($BackupKeep -lt 1) { throw "BackupKeep must be at least 1." }
-$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$pathParts = foreach ($scope in 'Machine', 'User', 'Process') {
-    foreach ($entry in ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
-        $dir = $entry.Trim().Trim('"')
-        if ($dir -and $seen.Add($dir)) { $dir }
+$resolvedBundle = $BundlePath
+if ($BundlePath) {
+    if (-not [IO.Path]::IsPathRooted($BundlePath)) {
+        $resolvedBundle = Join-Path $env:USERPROFILE $BundlePath
     }
+    if (-not (Test-Path -LiteralPath $resolvedBundle -PathType Leaf)) { throw "Bundle not found: $resolvedBundle" }
 }
-$MergedPath = $pathParts -join ';'
-$env:Path = $MergedPath
 
-$missing = @('git', 'node', 'pnpm', 'ffmpeg', 'ffprobe', 'nssm' | Where-Object {
-    -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue)
-})
-if ($missing.Count) { throw "Missing commands on PATH: $($missing -join ', ')." }
-$NodeExe = (Get-Command node -CommandType Application).Source
-$NssmExe = (Get-Command nssm -CommandType Application).Source
-$PnpmExe = (Get-Command pnpm -CommandType Application).Source
-$version = Invoke-Step $NodeExe @('--version')
-if ($version -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw "Node >= 22 required, found $version." }
-if (-not (Test-Path -LiteralPath '.env' -PathType Leaf)) { throw "Missing .env in $RepoDir." }
-if (Invoke-Step git @('status', '--porcelain')) { throw "Server working tree is dirty." }
+try {
+    if ($BackupKeep -lt 1) { throw "BackupKeep must be at least 1." }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pathParts = foreach ($scope in 'Machine', 'User', 'Process') {
+        foreach ($entry in ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
+            $dir = $entry.Trim().Trim('"')
+            if ($dir -and $seen.Add($dir)) { $dir }
+        }
+    }
+    $MergedPath = $pathParts -join ';'
+    $env:Path = $MergedPath
 
-$service = Get-Service | Where-Object { $_.Name -eq $ServiceName }
-if (-not $Install) {
-    if (-not $service) { throw "Service $ServiceName does not exist. Run with -Install first." }
-    if ((Invoke-Step git @('branch', '--show-current')) -cne $Branch) { throw "Check out $Branch before deploying." }
-    Invoke-Step git @('pull', '--ff-only', 'origin', $Branch)
+    $missing = @('git', 'node', 'pnpm', 'ffmpeg', 'ffprobe', 'nssm' | Where-Object {
+        -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue)
+    })
+    if ($missing.Count) { throw "Missing commands on PATH: $($missing -join ', ')." }
+    $NodeExe = (Get-Command node -CommandType Application | Select-Object -First 1).Source
+    $NssmExe = (Get-Command nssm -CommandType Application | Select-Object -First 1).Source
+    $PnpmExe = (Get-Command pnpm -CommandType Application | Select-Object -First 1).Source
+    $version = Invoke-Step $NodeExe @('--version')
+    if ($version -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw "Node >= 22 required, found $version." }
+    if (-not (Test-Path -LiteralPath '.env' -PathType Leaf)) { throw "Missing .env in $RepoDir." }
+    if (Invoke-Step git @('status', '--porcelain')) { throw "Server working tree is dirty." }
+
+    $service = Get-Service | Where-Object { $_.Name -eq $ServiceName }
+    if (-not $Install -and -not $service) { throw "Service $ServiceName does not exist. Run with -Install first." }
+    if ($resolvedBundle -or -not $Install) {
+        if ((Invoke-Step git @('branch', '--show-current')) -cne $Branch) { throw "Check out $Branch before deploying." }
+        if ($resolvedBundle) {
+            Invoke-Step git @('pull', '--ff-only', $resolvedBundle, $Branch)
+        } else {
+            Invoke-Step git @('pull', '--ff-only', 'origin', $Branch)
+        }
+    }
+} finally {
+    if ($resolvedBundle) { Remove-Item -LiteralPath $resolvedBundle -Force }
 }
 
 Invoke-Step $PnpmExe @('install', '--frozen-lockfile')
