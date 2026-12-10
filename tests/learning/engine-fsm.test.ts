@@ -428,7 +428,7 @@ test("08:00 Shanghai, startup and catch-up share one push per Bot/day even after
   assert.equal(h.tracks()[0]!.lastDailyPushDate, "2030-01-02");
   assert.equal(h.lastCard().uuid, `history-daily-2030-01-02-episode-${episode.id}`);
   assert.deepEqual(cardElements(h.lastCard().card)[0], {
-    tag: "audio", audio_id: `ep_audio_${episode.id}`, duration: 96_000,
+    tag: "audio", audio_id: `ep_audio_${episode.id}`,
     file_key: episode.audioFileKey, show_time: true,
   });
   assert.ok(!cardElements(h.lastCard().card).some(({ tag }) => tag === "collapsible_panel"));

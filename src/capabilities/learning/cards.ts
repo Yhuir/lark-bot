@@ -46,15 +46,14 @@ function reviewButtons(episodeId: number) {
 export function buildEpisodeCard(input: {
   episode: Pick<LearningEpisode, "id" | "title" | "orderIndex" | "generatedLevel">;
   fileKey: string;
-  durationMs: number;
   transcript: string;
   questions: GeneratedEpisodePayload["questions"];
   hideTranscriptByDefault: boolean;
 }) {
-  const { episode, fileKey, durationMs, transcript, questions, hideTranscriptByDefault } = input;
+  const { episode, fileKey, transcript, questions, hideTranscriptByDefault } = input;
   const transcriptBlock = paragraph(transcript);
   return card(`第 ${episode.orderIndex} 集 · ${episode.title}`, [
-    { tag: "audio", audio_id: `ep_audio_${episode.id}`, file_key: fileKey, duration: durationMs, show_time: true },
+    { tag: "audio", audio_id: `ep_audio_${episode.id}`, file_key: fileKey, show_time: true },
     ...(episode.generatedLevel ? [paragraph(`当前内容档位 ${episode.generatedLevel}`)] : []),
     paragraph(questions.map((question, index) => `${index + 1}. ${question}`).join("\n")),
     hideTranscriptByDefault ? {

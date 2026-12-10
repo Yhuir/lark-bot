@@ -484,7 +484,7 @@ PRAGMA temp_store = MEMORY;
 
 #### 4.1.3 音频卡、盲听折叠与回传
 
-以下 JSON 的 `42`、`file_v3_example` 和 `96000` 分别换成实际剧集 ID、`fileKey` 和 `durationMs`。`audio_id` 采用 `ep_audio_${episodeId}`，首字符为字母且在同卡内唯一。本项目的音频元素必须包含 `audio_id` 及正整数毫秒 `duration`。英语原文用客户端原生 `collapsible_panel`，`expanded: false`，展开由客户端处理。
+以下 JSON 的 `42` 和 `file_v3_example` 分别换成实际剧集 ID 和 `fileKey`。`audio_id` 采用 `ep_audio_${episodeId}`，首字符为字母且在同卡内唯一。音频时长在 `client.im.file.create` 上传 OPUS 时传入正整数毫秒 `duration`，Card 2.0 的 `audio` 元素不传 `duration` 字段。英语原文用客户端原生 `collapsible_panel`，`expanded: false`，展开由客户端处理。
 
 ```json
 {
@@ -496,7 +496,6 @@ PRAGMA temp_store = MEMORY;
         "tag": "audio",
         "audio_id": "ep_audio_42",
         "file_key": "file_v3_example",
-        "duration": 96000,
         "show_time": true
       },
       {

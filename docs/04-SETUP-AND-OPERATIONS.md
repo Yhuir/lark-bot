@@ -182,7 +182,7 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 | 飞书发卡报错 `300230` | 同一张卡的 `audio_id` 重复 | 在整个卡片 JSON 中为每个音频元素分配以字母开头的唯一 ID |
 | 飞书发卡报错 `300240` | 发卡应用无法读取音频 `file_key` | 核对该 key 来自同一 Bot 的 `client.im.file.create`，上传类型为 `opus` |
 | 卡片音频显示降级占位图无法播放 | 飞书客户端版本低于 `V7.49` | 升级手机/桌面端飞书客户端至最新版本 |
-| 音频播放器进度条显示 `00:00` 或错乱 | 上传或卡片音频元素的 `duration` 缺失或单位错误 | 将 `ffprobe` 秒数换算为正整数毫秒，同时用于上传参数和卡片元素 |
+| 音频播放器进度条显示 `00:00` 或错乱 | `im.file.create` 上传 OPUS 时 `duration` 缺失或单位错误 | 将 `ffprobe` 秒数换算为正整数毫秒传入上传参数（注意 Card JSON 2.0 `audio` 元素不传 `duration`） |
 | 点击【提交批改】提示卡片交互超时 | 回调处理器在返回响应前同步等待 LLM 批改 | 确保 `onCardAction` 仅校验参数并立即返回 Toast，耗时任务放入 `ctx.runInBackground` |
 | DeepSeek 请求返回 `400 Bad Request` | 误用了 OpenAI 专有的 `json_schema` 或 Prompt 未包含 `"json"` 单词 | 确认使用 `response_format: { type: 'json_object' }` 且 System Prompt 显式含 `"json"` 与 `z.toJSONSchema()` |
 | 火山豆包 TTS 返回 `40402003` | 单次请求的 `req_params.text` 超长 | 检查三级切分后每段 ≤240 个 Unicode 码点且 ≤900 UTF-8 字节，再用 FFmpeg 拼接转 OPUS |

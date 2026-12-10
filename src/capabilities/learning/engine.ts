@@ -143,7 +143,7 @@ export function createLearningPlugin(
     }
 
     const card = buildEpisodeCard({
-      episode: ready, fileKey: ready.audioFileKey, durationMs: ready.audioDurationMs,
+      episode: ready, fileKey: ready.audioFileKey,
       transcript: ready.displayTranscript,
       questions: JSON.parse(ready.questionsJson) as GeneratedEpisodePayload["questions"],
       hideTranscriptByDefault: strategy.hideTranscriptByDefault,
