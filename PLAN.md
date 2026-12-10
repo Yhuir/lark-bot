@@ -57,7 +57,7 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 | M0 | 已收口 | 七份规范定稿 |
 | M1 | 已收口 | 实现提交 `e9c6609`、R1 定点修复 `72e211e`；`pnpm install --frozen-lockfile`、`pnpm typecheck && pnpm test`（9/9）、`pnpm build`、`pnpm db:generate` 与临时库 `pnpm db:migrate`（WAL + 5 表）全绿；独立 Review R1 发现 2 项契约缺口（移除 `SQLITE_DB_PATH` 别名、通用化 `level/generatedLevel` 列类型），修复后核验放行（免 R2）；未决项：无 |
 | M2 | 已收口 | M2.0 契约 `f01debf`、WT-2A `5a93174`、WT-2B `2a5c9aa`、M2.5 合并 `2207f92`、R1 定点修复 `93978f0`；`pnpm typecheck && pnpm test`（32/32，含真实本机 FFmpeg MP3→OPUS→WAV 往返与临时文件 SQLite 停机落库）、`pnpm build` 全绿，两个临时 Worktree 与分支已清理；独立 Review R1 确认 `spec_passed: true` 并发现 2 项生产缺陷（静默飞书 REST SDK logger 防 `app_secret` 明文泄漏、过滤 TTS 边界纯空白分片），修复后核验放行（免 R2）；未决项：无（真机 API/飞书联调按计划留待 M6） |
-| M3 | 待执行 | — |
+| M3 | 已收口 | 实现提交 `7182f61`、R1 定点修复 `ae9d9df`；`pnpm typecheck && pnpm test`（53/53，含架构门禁、M1/M2 回归与 21 个 M3 FSRS/状态机测试）、`pnpm build` 全绿；已锁定 `LearningStrategy` 契约；独立 Review R1 发现 2 项契约缺口（非绑定来信记录 `WARN` 后静默忽略、未绑定先校验非法斜杠命令不建轨），修复后总控核验 diff 与全量门禁放行（免 R2）；未决项：无 |
 | M4 | 待执行 | — |
 | M5 | 待执行 | — |
 | M6 | 待执行 | — |
