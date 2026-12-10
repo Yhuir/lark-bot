@@ -60,6 +60,6 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 | M3 | 已收口 | 实现提交 `7182f61`、R1 定点修复 `ae9d9df`；`pnpm typecheck && pnpm test`（53/53，含架构门禁、M1/M2 回归与 21 个 M3 FSRS/状态机测试）、`pnpm build` 全绿；已锁定 `LearningStrategy` 契约；独立 Review R1 发现 2 项契约缺口（非绑定来信记录 `WARN` 后静默忽略、未绑定先校验非法斜杠命令不建轨），修复后总控核验 diff 与全量门禁放行（免 R2）；未决项：无 |
 | M4 | 已收口 | 实现提交 `63faff6`；`pnpm typecheck && pnpm test`（60/60，含架构门禁、M1–M3 回归与 7 项 M4 Schema/Prompt/引擎集成测试）、`pnpm build` 全绿；独立 Review R1 裁决 `SHIP`（`spec_passed: true`，`must_fix: []`，`notes: []`）；未决项：无 |
 | M5 | 已收口 | 实现提交 `476bda4`；`pnpm typecheck && pnpm test`（68/68，含架构门禁、M1–M4 回归与 8 项 M5 L1–L4 算法/Schema/Prompt/盲听/FSRS/升降档集成测试）、`pnpm build` 全绿；独立 Review R1 裁决 `SHIP`（`spec_passed: true`，`must_fix: []`，`notes: []`）；未决项：无 |
-| M6 | 待执行 | — |
+| M6 | 待真机验收 | 实现提交 `b875486`；`pnpm typecheck && pnpm test`（68/68，含架构门禁覆盖 `src/main.ts`）、`pnpm build`（生成 `dist/main.js`）与缺凭证入口快速失败校验全绿；独立 Review R1 裁决 `SHIP_WITH_NOTES`（`spec_passed: true`，`must_fix: []`，附 1 条 `scripts/smoke.ts` 错误信息脱敏收口备注）；未决项：当前环境无真实 `.env`，Stage A 外部 API 冒烟（`pnpm smoke`）与 Stage B 飞书 V7.49+ 客户端 5 步验收待配置真实凭证后执行 |
 
 每次交接补记实现提交 SHA、命令结果、Review 结论与未决项。
