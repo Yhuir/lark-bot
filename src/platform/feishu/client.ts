@@ -21,6 +21,14 @@ const sdkFactories: FeishuGatewayFactories = {
   },
 };
 
+const silentClientLogger = {
+  error() {},
+  warn() {},
+  info() {},
+  debug() {},
+  trace() {},
+};
+
 interface GatewayOptions<TCardAction> {
   appId: string;
   appSecret: string;
@@ -123,12 +131,12 @@ export function createFeishuGateway<T>(
   factories: FeishuGatewayFactories = sdkFactories,
 ): FeishuGateway {
   const { appId, appSecret, logger } = options;
-  const credentials = { appId, appSecret, domain: Lark.Domain.Feishu, logger };
+  const credentials = { appId, appSecret, domain: Lark.Domain.Feishu };
   // REST failures propagate to the runtime. The SDK logs raw request bodies for those failures.
   const client = factories.createClient({
     ...credentials,
     appType: Lark.AppType.SelfBuild,
-    loggerLevel: Lark.LoggerLevel.fatal,
+    logger: silentClientLogger,
   });
   const dispatcher = new Lark.EventDispatcher({ logger }).register({
     "im.message.receive_v1": (data) => options.onMessage(() => decodeMessage(data, logger)),
@@ -154,7 +162,7 @@ export function createFeishuGateway<T>(
         onError = reject;
       });
       releaseStart = onReady;
-      socket = factories.createWsClient({ ...credentials, handshakeTimeoutMs: 15_000, onReady, onError });
+      socket = factories.createWsClient({ ...credentials, logger, handshakeTimeoutMs: 15_000, onReady, onError });
       // WSClient.start() initiates the connection and returns before the handshake completes.
       try {
         await Promise.all([socket.start({ eventDispatcher: dispatcher }), ready]);

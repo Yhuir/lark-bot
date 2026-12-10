@@ -63,6 +63,28 @@ test("TTS splits long continuous Chinese and emoji safely at both limits", () =>
   }
 });
 
+test("TTS drops whitespace-only chunks at character and byte limits", () => {
+  const chineseSentence = `${"中".repeat(239)}。`;
+  const secondSentence = `${"乙".repeat(239)}。`;
+  const asciiSentence = `${"a".repeat(239)}.`;
+  const asciiTail = "b".repeat(240);
+  const emoji = "🙂".repeat(225);
+  const cases = [
+    [`${chineseSentence}\n`, [chineseSentence]],
+    [`${chineseSentence}\n\n${secondSentence}`, [chineseSentence, secondSentence]],
+    [`${asciiSentence} ${asciiTail}`, [asciiSentence, asciiTail]],
+    [`${emoji} `, [emoji]],
+  ] as const;
+  for (const [input, expectedChunks] of cases) {
+    const chunks = splitTextIntoTtsChunks(input);
+    assert.deepEqual(chunks, expectedChunks);
+    for (const chunk of chunks) {
+      assert.ok(Array.from(chunk).length <= 240);
+      assert.ok(Buffer.byteLength(chunk, "utf8") <= 900);
+    }
+  }
+});
+
 test("Volcengine request protocol and real FFmpeg MP3 → OPUS → WAV round trip", async () => {
   const textParts = [`${"中".repeat(239)}。`, "结束。"];
   const requestIds: string[] = [];

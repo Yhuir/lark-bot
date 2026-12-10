@@ -194,6 +194,27 @@ test("starts distinct Bot connections, prunes first, and invokes onReady once af
   assert.ok(h.logs.some((log) => log.level === 50 && log.botId === "history" && log.taskName === "onReady"));
 });
 
+test("silences raw Feishu REST request logs and keeps WebSocket logs on the Bot logger", async (t) => {
+  const h = harness(t);
+  const history = credentials("history");
+  h.runtime.register({ ...history, onMessage: unexpected });
+  await h.runtime.start();
+
+  const restLogger = h.createClient.mock.calls[0]?.arguments[0].logger;
+  assert.ok(restLogger);
+  const requestBody = JSON.stringify({ app_id: history.appId, app_secret: history.appSecret });
+  const logCount = h.logs.length;
+  for (const level of ["error", "warn", "info", "debug", "trace"] as const) {
+    await restLogger[level]("Feishu token request failed", { data: requestBody });
+  }
+  assert.equal(h.logs.length, logCount);
+
+  const wsLogger = h.socket().options.logger;
+  assert.ok(wsLogger);
+  await wsLogger.info("WebSocket connected");
+  assert.ok(h.logs.some((log) => log.msg === "WebSocket connected" && log.botId === history.id));
+});
+
 test("filters unsupported Feishu messages and normalizes valid text and audio payloads", async (t) => {
   const h = harness(t);
   const received: InboundMessage[] = [];

@@ -42,7 +42,7 @@ function* splitAtBoundary(text: string, maxChars: number, level: number): Genera
 export function splitTextIntoTtsChunks(text: string, maxChars = 240): string[] {
   if (!text.trim()) throw new Error("TTS text must not be empty");
   if (!Number.isInteger(maxChars) || maxChars < 1) throw new RangeError("TTS maxChars must be a positive integer");
-  return Array.from(splitAtBoundary(text, maxChars, 0));
+  return Array.from(splitAtBoundary(text, maxChars, 0)).filter((chunk) => chunk.trim().length > 0);
 }
 
 export function createVolcTts(
