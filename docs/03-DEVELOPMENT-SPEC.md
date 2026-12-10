@@ -38,7 +38,7 @@ lark-bot/
 │   ├── capabilities/                    # 【Layer 2】可复用领域能力包
 │   │   └── learning/
 │   │       ├── schema.ts                # 4 张 learning_* Drizzle 表定义
-│   │       ├── repository.ts            # 原子仓储（所有读写强绑定 botId 隔离）
+│   │       ├── repository.ts            # 原子仓储（按 botId、openId 隔离学习状态）
 │   │       ├── fsrs.ts                  # ts-fsrs 纯函数封装
 │   │       ├── strategy.ts              # LearningStrategy 领域策略契约
 │   │       ├── cards.ts                 # 学习场景 Card JSON 2.0 模板（音频/盲听折叠/提醒/反馈/升级/完结/统计）
@@ -167,7 +167,7 @@ export interface PlatformContext {
    * 注册受优雅关闭追踪的后台异步任务（用于 3s 卡片快返后的耗时批改）。
    * 内部顶层统一捕获未处理异常：记录 ERROR 日志并可选向 failureChatId 发送明确失败提示。
    */
-  runInBackground(taskName: string, fn: () => Promise<void>, failureChatId?: string): void;
+  runInBackground(taskName: string, fn: () => Promise<void>, failureChatId?: string): Promise<void>;
 }
 
 export interface FeishuBotPlugin<TCardAction = unknown> {
@@ -381,11 +381,12 @@ PRAGMA temp_store = MEMORY;
 | `level_started_at` | `INTEGER` | `NULL` | 英语当前连续档位周期的起点（ms），同档换专题继承，历史为 NULL |
 | `ease_mode` | `INTEGER` | `NOT NULL DEFAULT 0` | 英语自动降压标志（`0` 正常 / `1` 降压） |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'active'` | `active` / `completed` / `archived` |
+| `daily_push_minute` | `INTEGER` | `NULL` | 上海时间分钟数，0–1439 表示自定义时间，−1 暂停，NULL 使用 CRON_PUSH |
 | `last_daily_push_date` | `TEXT` | `NULL` | 最近一次完成每日自动推送的自然日（`YYYY-MM-DD`, `Asia/Shanghai`），用于休眠补跑与单日最多推一次幂等 |
 | `created_at` | `INTEGER` | `NOT NULL` | 创建时间戳（ms） |
 | `updated_at` | `INTEGER` | `NOT NULL` | 更新时间戳（ms） |
 
-*约束与索引*：同一 `bot_id` 下最多仅允许 1 条 `status = 'active'` 轨道（部分唯一索引 `CREATE UNIQUE INDEX uq_tracks_active_bot ON learning_tracks(bot_id) WHERE status = 'active'`）。
+*约束与索引*：同一 `(bot_id, open_id)` 下最多仅允许 1 条 `status = 'active'` 轨道（部分唯一索引 `CREATE UNIQUE INDEX uq_tracks_active_bot_user ON learning_tracks(bot_id, open_id) WHERE status = 'active'`）。
 
 #### 表 3：`learning_episodes`（合并大纲节点与每日剧集，贯通全状态机）
 
@@ -440,7 +441,8 @@ PRAGMA temp_store = MEMORY;
 | 字段名 | SQLite 类型 | 约束 | 说明 |
 |---|---|---|---|
 | `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | 卡片 ID |
-| `bot_id` | `TEXT` | `NOT NULL` | `history` / `english` 严格隔离 |
+| `bot_id` | `TEXT` | `NOT NULL` | 所属机器人 |
+| `open_id` | `TEXT` | `NOT NULL` | 本 Bot 内的学习用户 |
 | `track_id` | `INTEGER` | `NOT NULL REFERENCES learning_tracks(id)` | 来源轨道 |
 | `episode_id` | `INTEGER` | `NULL REFERENCES learning_episodes(id)` | 来源剧集 |
 | `card_key` | `TEXT` | `NOT NULL` | 唯一知识键（历史事件名 / 英语词块或病句键） |
@@ -458,8 +460,8 @@ PRAGMA temp_store = MEMORY;
 | `learning_steps` | `INTEGER` | `NOT NULL DEFAULT 0` | `ts-fsrs` v5 的当前学习步数 |
 
 *约束与索引*：
-- `UNIQUE(bot_id, card_key)`
-- `idx_fsrs_bot_due (bot_id, due_at)`
+- `UNIQUE(bot_id, open_id, card_key)`
+- `idx_fsrs_bot_user_due (bot_id, open_id, due_at)`
 
 ---
 
@@ -471,7 +473,7 @@ PRAGMA temp_store = MEMORY;
 
 每个插件创建自己的 `Lark.Client`（`AppType.SelfBuild`、`Domain.Feishu`）与 `Lark.WSClient`，向 `new Lark.EventDispatcher({}).register(...)` 注册 `im.message.receive_v1` 和 `card.action.trigger`，以 `await wsClient.start({ eventDispatcher })` 启动。SDK 回调接收展开的事件数据。
 
-- **消息**。仅处理 `data.message.chat_type === 'p2p'` 的人类用户文本及语音。取 `data.sender.sender_id.open_id` 与 `data.message` 的聊天及消息 ID，解析消息 JSON `content` 中的文字或语音元数据。若该 Bot 任一轨道已有绑定，学习引擎比对 `openId/chatId`，对其他来信记录 `WARN` 后忽略。首次绑定与之后换专题共用同一位用户的绑定。首条有效命令为 `/topic` 时直接初始化指定专题，其他首次有效消息初始化默认专题。
+- **消息**。仅处理 `data.message.chat_type === 'p2p'` 的人类用户文本及语音。取 `data.sender.sender_id.open_id` 与 `data.message` 的聊天及消息 ID，解析消息 JSON `content` 中的文字或语音元数据。按发送者 openId 查活跃轨道，再查最近轨道。首次建轨与帮助入口遵循 [PRD §2](./01-PRD.md#2-交互载体与零配置体验)。已绑定用户可在无在途锁时用 `/start` 更新会话，其他非当前会话来信记 WARN 后忽略。
 - **去重**。键为 `${botId}:msg:${messageId}`。分发前查询 `processed_events` 并挡住同键在途重入。学习处理器有业务写库时，在同一事务内写入该键（典型如保存作答或新建专题）；无业务写库时，在处理器成功处理或接收任务后记账。写库尚未成功且处理抛错时保留重投机会。背景命令部分完成时以业务状态恢复，例如 `/now` 复用 `ready`。
 - **回调**。取 `data.operator.open_id`、`data.context.open_chat_id`、`data.context.open_message_id`、`data.action.value`。网关使用插件注入的 `cardActionSchema` 安全解析，对非法负载记录 `WARN` 并返回错误 Toast。学习引擎只接收强类型动作，校验 Bot、轨道及目标剧集的归属和有效状态。回调不写入 `processed_events`，旧卡或重复操作均返回明确 Toast。已完成剧集的提交按钮允许恢复反馈，见 §5.3。
 - **回包**。3 秒内返回响应。`resp.card` 存在时，返回 `{ toast: resp.toast, card: { type: 'raw', data: resp.card } }`；否则仅返回 Toast 或空响应。LLM、TTS 与长耗时工作由 `ctx.runInBackground` 执行。 [回调接收方式](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)
@@ -515,6 +517,8 @@ PRAGMA temp_store = MEMORY;
 
 ```ts
 const LearningCardActionSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('set_push_time'), minute: z.number().int().min(-1).max(1439) }),
+  z.object({ action: z.literal('set_level'), level: z.enum(['L1', 'L2', 'L3', 'L4']) }),
   z.object({ action: z.literal('submit_review'), episodeId: z.number().int().positive() }),
   z.object({ action: z.literal('skip_episode'), episodeId: z.number().int().positive() }),
   z.object({
@@ -574,8 +578,8 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 ### 5.1 FSRS 与补讲
 
 - `fsrs.ts` 用 `createEmptyCard(now)` 实现 `createInitialCard(now)`，用 `fsrs(generatorParameters({ enable_fuzz: true }))` 的 `repeat(card, now)[grade].card` 实现复习。评分 `1..4` 映射 `Rating.Again / Hard / Good / Easy`。仓储往返完整的 v5 Card 参数（含 `learning_steps`）。
-- 生成前从同一 `bot_id` 下取 `due_at <= now` 的卡，按 `due_at ASC, id ASC` 排序，历史最多 1 张、英语最多 2 张。传给 `buildEpisodePrompt`，与生成成果一起保存到 `ready`（`due_card_ids_json`）。后续发送与批改沿用这批 ID。
-- 完成复盘时，在同一 SQLite 事务内更新剧集为 `completed`、写 `feedback_json`、调度抽中的旧卡，并将 `new_knowledge_items_json` 和英语 `extraCardsToCreate` 按 `(bot_id, card_key)` upsert。旧键只更新 `prompt/reference`，保留记忆状态；新键用 `createInitialCard(now)`。批改输出的 `reviewedCardRatings` 只接受 `due_card_ids_json` 白名单中的对应 Bot 卡片，每个卡 ID 计一次，保留首条有效评分并将过滤后的结果写入反馈。跳过或归档未完成剧集时不写入新卡。
+- 生成前从同一 `(bot_id, open_id)` 下取 `due_at <= now` 的卡，按 `due_at ASC, id ASC` 排序，历史最多 1 张、英语最多 2 张。传给 `buildEpisodePrompt`，与生成成果一起保存到 `ready`（`due_card_ids_json`）。后续发送与批改沿用这批 ID。
+- 完成复盘时，在同一 SQLite 事务内更新剧集为 `completed`、写 `feedback_json`、调度抽中的旧卡，并将 `new_knowledge_items_json` 和英语 `extraCardsToCreate` 按 `(bot_id, open_id, card_key)` upsert。旧键只更新 `prompt/reference`，保留记忆状态；新键用 `createInitialCard(now)`。批改输出的 `reviewedCardRatings` 只接受 `due_card_ids_json` 白名单中该 Bot 当前用户的卡片，每个卡 ID 计一次，保留首条有效评分并将过滤后的结果写入反馈。跳过或归档未完成剧集时不写入新卡。
 - 生成同轨道第 `N` 集时，只查询 `order_index < N` 且 `status = 'completed'` 的剧集，按 `ORDER BY order_index DESC LIMIT 1` 取一条。仅当该集 `needs_remediation = 1` 且 `remediation_note` 非空时，将该说明传入 `previousRemediationNote`，其余情况传 `null`。新的已完成复盘成为后续补讲来源，中间跳过的剧集不改变该来源。
 
 ### 5.2 学科生成与评分契约
@@ -598,7 +602,7 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 ### 5.3 提交、跳过与反馈恢复
 
 1. 收到文本或语音作答时，依据当前待复盘集写入 `learning_submissions` 并将首条作答推进为 `collecting`。显式 `/ask <问题>` 跳过作答收集，无待复盘集时普通文字视为自由追问。自由追问场景收到纯语音仅回复「自由追问请发送文字（或 `/ask <问题>`）；如需开启新课程请发 `/now`」。
-2. `submit_review` 或 `/submit` 同步查验归属、活跃状态与 `gradingEpisodeIds`，读取按 `created_at ASC, id ASC` 排序的前 10 条作答 ID。0 条即提示先作答。已有锁时返回「正在批改中，请勿重复提交」。锁定并登记后台任务后立即应答，后台按该 ID 快照原顺序读取；批改期间继续作答提示「正在批改中，请等待反馈返回」，`/skip` 或跳过按钮提示「正在批改中，无法跳过」。后台在 `finally` 释放锁。
+2. `submit_review` 或 `/submit` 同步查验归属、活跃状态与 该用户在 `gradingByUser` 中的批改锁，读取按 `created_at ASC, id ASC` 排序的前 10 条作答 ID。0 条即提示先作答。已有锁时返回「正在批改中，请勿重复提交」。锁定并登记后台任务后立即应答，后台按该 ID 快照原顺序读取；批改期间继续作答提示「正在批改中，请等待反馈返回」，`/skip` 或跳过按钮提示「正在批改中，无法跳过」。后台在 `finally` 释放锁。
 3. 批改失败且未落库时保留作答与 `collecting`，用户可再次提交。批改落库成功且 `completed`、`feedback_json` 非空时，原卡提交按钮在校验归属后允许重发同一反馈。 `/submit` 在无当前阻塞集时重发该 Bot 同一绑定用户最近一次已完成反馈。如有更新的阻塞集，原卡提交回明确旧卡提示，`/submit` 处理当前集。旧卡跳过或无效升档只回明确 Toast。
 4. 反馈重发在受追踪任务中只发已有反馈卡。发卡在回调应答预算内成功时回 Toast「批改已完成，已重新发送反馈卡片」。发卡较慢时先在 3 秒内回「批改已完成，正在重新发送反馈卡片」，由同一任务继续发卡；失败由 runtime 提示。 `/submit` 用文字回复相同结果。重发不调用模型、不再写 FSRS。
 5. `/skip` 仅对当前阻塞集生效，落库为 `skipped` 后立即申请推送下一集。 `/topic` 成功生成新大纲后，在同一事务归档旧活跃轨道并创建新轨道及大纲。批改及生成/发卡在途时拒绝会改变其前提的跳过、换专题或档位操作，返回稍后再试提示。
@@ -613,14 +617,16 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 | L4 | B2–C1 | 350–420 | 1.00 | 5 | — |
 
 - `resolveEffectiveLevelSpec` 在 `ease_mode` 下将词数上下限乘 0.8 后四舍五入，语速减 0.10 并保持至少 0.80，词块数照表。
-- `recentScores` 是当前 `bot_id = 'english'`、当前 `generated_level`、当前连续档位周期内推送的最近最多 7 条 `completed` 剧集的 `review_score`，按 `completed_at DESC, id DESC` 排列。使用 `pushed_at >= level_started_at` 确认所属周期，换专题继承档位、周期与降压状态；实际切档开启新周期并关闭降压，切回旧档也重新累积。已发旧档的剧集仍可复盘，评分归原生成档位。
-- 遗忘率以近 14 天同 Bot `completed`、`completed_at >= now - 14 * 86_400_000` 的剧集为样本，遍历 `feedback_json.reviewedCardRatings`，仅统计当集 `due_card_ids_json` 命中的旧卡。计 `reviewCount14d` 和其中 `rating === 1` 的 `lapseCount14d`。样本 <3 时传 `lapseRate14d: null`，否则为两计数之比。
+- `recentScores` 是当前英语 Bot 用户、当前 `generated_level`、当前连续档位周期内推送的最近最多 7 条 `completed` 剧集的 `review_score`，按 `completed_at DESC, id DESC` 排列。使用 `pushed_at >= level_started_at` 确认所属周期，换专题继承档位、周期与降压状态；实际切档开启新周期并关闭降压，切回旧档也重新累积。已发旧档的剧集仍可复盘，评分归原生成档位。
+- 遗忘率以近 14 天同 Bot 同用户 `completed`、`completed_at >= now - 14 * 86_400_000` 的剧集为样本，遍历 `feedback_json.reviewedCardRatings`，仅统计当集 `due_card_ids_json` 命中的旧卡。计 `reviewCount14d` 和其中 `rating === 1` 的 `lapseCount14d`。样本 <3 时传 `lapseRate14d: null`，否则为两计数之比。
 - `evaluateEnglishLevelProgress` 与 `LearningStrategy.evaluateLevelProgress` 都接收 `lapseRate14d: number | null`。非 L4、已有 7 条综合分且均分 ≥3.3、遗忘率非空且 <0.15 时，`suggestLevelUp = true`。降压未启用时需连续 3 次 ≤2.0 才开启；启用后需最新一次 ≥3.0 方才关闭。无新样本维持原降压状态。
 - `confirm_level_up` 验证当前活跃轨道、用户、目标确为下一档及当前仍满足升档条件，才应用档位。 `/level` 仅英语接受 L1–L4。实际切档与 `ready → planned` 在同一事务完成，原待发内容、抽卡、音频与档位字段清空。
 
 ### 5.5 每日自动推送与手动恢复
 
-`CRON_PUSH` 仅接受 `M H * * *`（分钟 0–59，小时 0–23），默认 `0 8 * * *`，时区固定 `Asia/Shanghai`。定时、启动 `onReady` 一次和 `*/15 * * * *` 补跑均进入同一个每日用例。跨入口共享按 Bot 的生成/发送互斥，手动入口复用同一互斥。无活跃轨道、早于当日推送时刻、或该 Bot **任一轨道**的 `last_daily_push_date` 等于上海自然日 `todayStr` 时结束。
+`CRON_PUSH` 仅接受 `M H * * *`（分钟 0–59，小时 0–23），默认 `0 8 * * *`，时区固定 `Asia/Shanghai`。该配置提供默认分钟数。每个 Bot 仅注册 `daily_push`（`* * * * *`），与 `onReady` 共用巡检与防重入标志。逐位用户重查当前活跃轨道与上海日期。该用户批改或投递在途、已暂停、尚未到时刻，或本人任一轨道已记录今日推送时跳过。每人独立持有投递锁；等待 `runInBackground("daily_push_user", work)` 完成，失败只记 ERROR 后继续下一位。
+
+`/settings` 和 `/time` 使用本人的活跃或最近轨道。时间按钮和英语档位按钮通过原生 `column_set` 排列，回调在当前会话校验归属后返回 Toast 和更新的卡片。设置推送时间可在批改中完成；切档须本人空闲，重复选择当前档位仅回 Toast。时间和会话变更与入站消息幂等键同事务写入。
 
 - **A · 待复盘**。当有 `pushed` 或 `collecting` 剧集时发防漏听提醒卡，标注当前阻塞集。成功后记当日日期，零 LLM/TTS 调用。
 - **B · 可推剧集**。已有 `ready` 则直接用已上传的 `file_key` 发卡。有 `planned` 时按序选下一条，完成 LLM、豆包 TTS、OPUS 转码及上传后先入库为 `ready`，写入生成结果、抽卡及新增知识项，再发卡。成功后事务置 `pushed`，写消息 ID、时间及当日自动推送日期。调用发卡失败时保留 `ready`，补跑或 `/now` 复用音频，零重复 LLM/TTS 请求。
@@ -638,9 +644,9 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 ## 7. 测试与验收策略
 
 1. **`tests/architecture.test.ts`**。用 TypeScript AST 静态扫描 `src/**`，解析静态导入、转导出、动态导入与类型导入的目标，含相对 `.js` 到源文件的解析及包子路径。依 [架构 §2.1](./02-ARCHITECTURE.md#21-依赖白名单) 检查层级包白名单和跨 Bot 引用。检查 `catch` 子句与 Promise `.catch`，仅保留 AGENTS 授权位置；允许仅释放资源的 `try/finally`。识别 Zod 的 `.parse/.safeParse` 及异步变体调用（含链式或导入 Schema），并允许 `JSON.parse`、`z.toJSONSchema` 与内部 Schema 定义。失败输出文件、行号、规则和修复提示。
-2. **`db-and-config.test.ts`**。边界配置、严格 Cron、临时文件库 WAL、共用迁移生成 5 张应用表、部分唯一索引和消息幂等。
+2. **`db-and-config.test.ts`**。边界配置、严格 Cron、临时文件库 WAL、共用迁移生成 5 张应用表、部分唯一索引和消息幂等。0001 以轨道 ID 和 Bot 回填旧卡的 open_id，保留卡片 ID 及排期字段，无法归属的旧卡触发整个迁移事务回滚。
 3. **`audio-and-ai.test.ts`**。真实 FFmpeg 拼接的 OPUS 验证 `codec_name=opus`、`channels=1`、`durationMs>0`，反解 WAV 验证 `codec_name=pcm_s16le`、`sample_rate=16000`、`channels=1`。验证临时目录消费后清理、三级分段、混合作答顺序、JSON 对象与一次带错修正。
 4. **`runtime-and-feishu.test.ts`**。单聊、消息去重时机、非法回传和 raw 响应格式、后台错误隔离、拒绝新入站以及等待已有任务落库。
-5. **`fsrs.test.ts`、`engine-fsm.test.ts`**。FSRS 纯函数和内存 SQLite 状态机，覆盖当日三分支、启动与 15 分钟补跑、换题后按 Bot 幂等、`ready` 重发、快照和双击、跳过、反馈重发、补讲与记忆写入事务。
+5. **`fsrs.test.ts`、`engine-fsm.test.ts`**。FSRS 纯函数和内存 SQLite 状态机，覆盖当日三分支、启动与逐分钟巡检、换题后按 Bot 和用户幂等、`ready` 重发、快照和双击、跳过、反馈重发、补讲与记忆写入事务。
 6. **`history.test.ts`、`english.test.ts`**。学科 Prompt、Schema、引擎集成、切档重置、英语纯文字空发音分和有音频三项评分，覆盖不足 3 条旧卡样本、7 次窗口与迟滞降压。
 7. **M6 真机验收**。 `pnpm smoke` 用真实环境验证 DeepSeek 对象、豆包合成并转 OPUS、百炼多段 WAV 流式听音及清理。飞书客户端执行 [M6 的 5 步](../PLAN.md#m6--装配与真机验收)。

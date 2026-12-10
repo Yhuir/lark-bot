@@ -2,7 +2,10 @@ export type LearningLevel = "L1" | "L2" | "L3" | "L4";
 export type LevelUpTarget = Exclude<LearningLevel, "L1">;
 
 type LearningCommand =
-  | { kind: "start" | "now" | "skip" | "submit" | "stats" }
+  | { kind: "start" | "now" | "skip" | "submit" | "stats" | "help" }
+  | { kind: "settings" }
+  | { kind: "time"; action: "show" }
+  | { kind: "time"; action: "set"; minute: number }
   | { kind: "topic"; topic: string }
   | { kind: "ask"; question: string }
   | { kind: "level"; level: LearningLevel }
@@ -17,7 +20,7 @@ export function parseLearningCommand(text: string): LearningCommand | null {
 
   switch (command) {
     case "topic":
-      return argument ? { kind: "topic", topic: argument } : { kind: "invalid", reason: "请发送 /topic <主题>。" };
+      return argument ? { kind: "topic", topic: argument } : { kind: "invalid", reason: "请发送 /topic <你想学的主题>，例如：/topic 宋朝经济。" };
     case "ask":
       return argument ? { kind: "ask", question: argument } : { kind: "invalid", reason: "请发送 /ask <问题>。" };
     case "level":
@@ -25,6 +28,15 @@ export function parseLearningCommand(text: string): LearningCommand | null {
         return { kind: "level", level: argument };
       }
       return { kind: "invalid", reason: "请发送 /level L1、/level L2、/level L3 或 /level L4。" };
+    case "time": {
+      if (!argument) return { kind: "time", action: "show" };
+      if (argument.toLowerCase() === "off") return { kind: "time", action: "set", minute: -1 };
+      const match = /^([01]?\d|2[0-3]):([0-5]\d)$/u.exec(argument);
+      if (match) return { kind: "time", action: "set", minute: Number(match[1]) * 60 + Number(match[2]) };
+      return { kind: "invalid", reason: "请发送 /time HH:MM（如 /time 07:30）、/time off 暂停，或 /time 查看当前设置。" };
+    }
+    case "help":
+    case "settings":
     case "start":
     case "now":
     case "skip":
@@ -32,6 +44,6 @@ export function parseLearningCommand(text: string): LearningCommand | null {
     case "stats":
       return argument ? { kind: "invalid", reason: `/${command} 无需参数。` } : { kind: command };
     default:
-      return { kind: "invalid", reason: "未知命令。发送 /start 查看可用命令。" };
+      return { kind: "invalid", reason: "未知命令。发送 /help 查看可用命令。" };
   }
 }

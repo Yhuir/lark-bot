@@ -4,6 +4,8 @@ import type { LearningEpisode, LearningTrack } from "./schema.js";
 import type { GeneratedEpisodePayload, ReviewGradeResult } from "./strategy.js";
 
 export const LearningCardActionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("set_push_time"), minute: z.number().int().min(-1).max(1439) }),
+  z.object({ action: z.literal("set_level"), level: z.enum(["L1", "L2", "L3", "L4"]) }),
   z.object({ action: z.literal("submit_review"), episodeId: z.number().int().positive() }),
   z.object({ action: z.literal("skip_episode"), episodeId: z.number().int().positive() }),
   z.object({
@@ -110,5 +112,58 @@ export function buildStatsCard(
     ...(track.level ? [paragraph(`当前档位 ${track.level}`)] : []),
     paragraph(`到期记忆卡 ${stats.due} 张`),
     paragraph(stats.average === null ? "近 7 次平均分 · 暂无复盘记录" : `近 7 次平均分 ${stats.average.toFixed(2)} / 4`),
+  ]);
+}
+
+export function buildHelpCard(isEnglish: boolean) {
+  return card("学习命令说明", [
+    paragraph([
+      "/start  开启默认专题或绑定当前会话",
+      "/topic <主题>  开启指定专题",
+      "/now  收听下一集",
+      "/skip  跳过本集并继续",
+      "/submit  提交批改或重发最近反馈",
+      "/ask <问题>  自由追问",
+      "/stats  查看学习进度",
+      "/time  查看推送时间，发送 /time HH:MM 修改或 /time off 暂停",
+      ...(isEnglish ? ["/level <L1|L2|L3|L4>  调整英语档位"] : []),
+      "/settings  打开学习设置",
+      "/help  查看命令说明",
+    ].join("\n")),
+    paragraph("待复盘时可分条发送语音或文字作答，再点「提交批改」。没有待复盘剧集时可直接发文字追问。"),
+  ]);
+}
+
+function clockLabel(minute: number) {
+  return [Math.floor(minute / 60), minute % 60].map((part) => String(part).padStart(2, "0")).join(":");
+}
+
+export function pushTimeLabel(minute: number | null, defaultMinute: number) {
+  if (minute === -1) return "已暂停";
+  return clockLabel(minute ?? defaultMinute) + (minute === null ? "（默认）" : "");
+}
+
+function buttonRow(buttons: ReturnType<typeof button>[]) {
+  return {
+    tag: "column_set", flex_mode: "flow",
+    columns: buttons.map((item) => ({ tag: "column", width: "auto", elements: [item] })),
+  };
+}
+
+export function buildSettingsCard(input: { dailyPushMinute: number | null; defaultMinute: number; level: string | null }) {
+  const { dailyPushMinute, defaultMinute, level } = input;
+  const times = [420, 450, 480, 510, 1260, -1].map((minute) => button(
+    minute === -1 ? "暂停自动推送" : clockLabel(minute), { action: "set_push_time", minute },
+    minute === (dailyPushMinute ?? defaultMinute) ? "primary" : "default",
+  ));
+  return card("学习设置", [
+    paragraph(`每日推送（上海时间） ${pushTimeLabel(dailyPushMinute, defaultMinute)}`),
+    buttonRow(times.slice(0, 3)), buttonRow(times.slice(3)),
+    { tag: "markdown", text_size: "notation", content: "其他任意时间可发送 `/time HH:MM`" },
+    ...(level === null ? [] : [
+      paragraph(`当前英语档位 ${level}`),
+      buttonRow((["L1", "L2", "L3", "L4"] as const).map((option) =>
+        button(option, { action: "set_level", level: option }, option === level ? "primary" : "default"))),
+    ]),
   ]);
 }

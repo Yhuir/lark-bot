@@ -218,6 +218,7 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
         traces.failures.push({ name, err, ...(chatId ? { chatId } : {}) });
       }).finally(() => inFlight.delete(work));
       inFlight.add(work);
+      return work;
     },
   };
   const plugin = createLearningPlugin(strategy, { appId: "test-app", appSecret: "test-secret", cronPush: options.cron ?? "0 8 * * *" });
@@ -239,7 +240,6 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
     db, botId, ctx, plugin, traces, controls, textMsg, audioMsg, receive, message, action,
     ready: () => plugin.onReady!(ctx),
     daily: () => plugin.schedules![0]!.run(ctx),
-    catchup: () => plugin.schedules![1]!.run(ctx),
     drain: async () => { while (inFlight.size) await Promise.all([...inFlight]); },
     tracks: () => db.select().from(learningTracks).where(eq(learningTracks.botId, botId)).orderBy(asc(learningTracks.id)).all(),
     episodes: () => db.select().from(learningEpisodes).where(eq(learningEpisodes.botId, botId)).orderBy(asc(learningEpisodes.id)).all(),
@@ -255,7 +255,7 @@ type Harness = ReturnType<typeof harness>;
 
 function seedCard(h: Harness, cardKey: string, extra: Partial<typeof learningFsrsCards.$inferInsert> = {}) {
   return h.db.insert(learningFsrsCards).values({
-    botId: h.botId, trackId: h.tracks().at(-1)!.id,
+    botId: h.botId, openId: owner.openId, trackId: h.tracks().at(-1)!.id,
     cardKey, prompt: "旧提问", reference: "旧参考", dueAt: Date.now() - day, ...extra,
   }).returning().get();
 }
@@ -275,7 +275,7 @@ async function textReview(h: Harness, answer = "文字作答") {
   await h.drain();
 }
 
-test("binds on /start or a first /topic and rejects a different user or chat for both entry points", async (t) => {
+test("binds on /start or first /topic, rejects foreign callbacks and only rebinds a chat on /start", async (t) => {
   const h = harness(t);
   const start = h.textMsg("/start");
   await h.receive(start);
@@ -299,17 +299,17 @@ test("binds on /start or a first /topic and rejects a different user or chat for
   const id = h.episodes()[0]!.id;
   const textCount = h.traces.texts.length;
   const cardCount = h.traces.attempts.length;
-  for (const outsider of [{ ...owner, openId: "another-user" }, { ...owner, chatId: "another-chat" }]) {
-    for (const text of ["/topic 不该切换", "不接受的作答"]) {
-      const msg = h.textMsg(text, outsider);
-      await h.receive(msg);
-      assert.deepEqual(h.traces.warnings.at(-1), {
-        level: 40, ...outsider, messageId: msg.messageId, msg: "Ignored message from unbound user or chat",
-      });
-    }
+  const newChat = { ...owner, chatId: "another-chat" };
+  for (const text of ["/topic 不该切换", "不接受的作答"]) {
+    const msg = h.textMsg(text, newChat);
+    await h.receive(msg);
+    assert.deepEqual(h.traces.warnings.at(-1), {
+      level: 40, ...newChat, messageId: msg.messageId, msg: "Ignored message from unbound chat",
+    });
+  }
+  for (const outsider of [{ ...owner, openId: "another-user" }, newChat]) {
     const response = await h.action({ action: "skip_episode", episodeId: id }, outsider);
     assert.equal(response.toast?.type, "error");
-    assert.match(response.toast!.content, /已绑定/);
     assert.deepEqual(h.traces.warnings.at(-1), {
       level: 40, ...outsider, messageId: "old-card", msg: "Rejected card action from unbound user or chat",
     });
@@ -319,6 +319,14 @@ test("binds on /start or a first /topic and rejects a different user or chat for
   assert.equal(h.tracks().length, 1);
   assert.equal(h.submissions().length, 0);
   assert.equal(h.episodes()[0]!.status, "pushed");
+  const rebind = h.textMsg("/start", newChat);
+  await h.receive(rebind);
+  assert.ok(hasProcessedEvent(h.db, h.botId, rebind.messageId));
+  assert.equal(h.tracks()[0]!.chatId, newChat.chatId);
+  assert.equal(h.traces.outlines.length, 1);
+  assert.equal((await h.action({ action: "skip_episode", episodeId: id })).toast?.type, "error");
+  await h.message("新会话的作答", newChat);
+  assert.equal(h.submissions().length, 1);
 });
 
 test("invalid first commands produce errors without calling the model or claiming the binding", async (t) => {
@@ -394,13 +402,13 @@ test("changes topics atomically, preserves memory, and inherits the English leve
   assert.match((await h.action({ action: "submit_review", episodeId: h.episodes()[0]!.id })).toast!.content, /已失效/);
 });
 
-test("08:00 Shanghai, startup and catch-up share one push per Bot/day even after changing topics", async (t) => {
+test("08:00 Shanghai, startup and catch-up share one push per learner/day even after changing topics", async (t) => {
   const setTime = clock(t, morning - 1);
   const h = harness(t);
   await h.ready(); // No binding.
   await h.message("/start");
-  assert.deepEqual(h.plugin.schedules?.map(({ cron }) => cron), ["0 8 * * *", "*/15 * * * *"]);
-  await Promise.all([h.ready(), h.daily(), h.catchup()]);
+  assert.deepEqual(h.plugin.schedules?.map(({ cron }) => cron), ["* * * * *"]);
+  await Promise.all([h.ready(), h.daily()]);
   assert.equal(h.traces.generation.length, 0);
   const enter = waitPoint();
   const release = waitPoint();
@@ -413,7 +421,7 @@ test("08:00 Shanghai, startup and catch-up share one push per Bot/day even after
   const push = h.daily();
   await enter.promise;
   try {
-    await Promise.all([h.ready(), h.catchup(), h.daily(), h.message("/now")]);
+    await Promise.all([h.ready(), h.daily(), h.message("/now")]);
     assert.match(h.lastText()!, /正在准备或发送课程/);
     assert.equal(h.traces.generation.length, 1);
     assert.equal(h.episodes()[0]!.status, "planned");
@@ -435,7 +443,7 @@ test("08:00 Shanghai, startup and catch-up share one push per Bot/day even after
   await assert.rejects(access(h.traces.workDirs[0]!), { code: "ENOENT" });
 
   await h.message("/topic 新专题");
-  await h.catchup();
+  await h.daily();
   assert.equal(h.traces.sent.length, 1);
   assert.equal(h.tracks()[0]!.status, "archived");
   assert.equal(h.tracks()[1]!.lastDailyPushDate, null);
@@ -463,7 +471,7 @@ test("08:00 Shanghai, startup and catch-up share one push per Bot/day even after
   const blocking = h.episodes().find(({ status, trackId }) => status === "pushed" && trackId === h.tracks()[1]!.id)!;
   const aiCalls = h.traces.structured.length;
   const ttsCalls = h.traces.voices.length;
-  await h.catchup();
+  await h.daily();
   assert.equal(h.lastCard().uuid, `history-daily-2030-01-03-reminder-${blocking.id}`);
   assert.match(JSON.stringify(h.lastCard().card), /复习提醒/);
   assert.equal(h.tracks()[1]!.lastDailyPushDate, "2030-01-03");
@@ -480,10 +488,10 @@ test("uses the injected Shanghai hour and minute across the local day boundary",
   await h.ready();
   assert.equal(h.tracks()[0]!.lastDailyPushDate, "2030-01-01");
   setTime(Date.parse("2030-01-01T16:14:59Z"));
-  await h.catchup();
+  await h.daily();
   assert.equal(h.traces.sent.length, 1);
   setTime(Date.parse("2030-01-01T16:15:00Z"));
-  await h.catchup();
+  await h.daily();
   assert.match(h.lastCard().uuid!, /daily-2030-01-02-reminder/);
 });
 
@@ -493,7 +501,8 @@ for (const recovery of ["catchup", "/now"] as const) {
     const h = harness(t);
     await h.message("/start");
     h.controls.beforeCard = () => { throw new Error("Feishu unavailable"); };
-    await assert.rejects(h.daily(), /Feishu unavailable/);
+    await h.daily();
+    assert.match(String(h.traces.failures.at(-1)?.err), /Feishu unavailable/);
     const ready = h.episodes()[0]!;
     assert.equal(ready.status, "ready");
     assert.ok(ready.audioFileKey);
@@ -505,7 +514,7 @@ for (const recovery of ["catchup", "/now"] as const) {
 
     h.controls.beforeCard = () => {};
     const request = h.textMsg("/now");
-    if (recovery === "catchup") await h.catchup();
+    if (recovery === "catchup") await h.daily();
     else await h.receive(request);
     assert.equal(h.episodes()[0]!.status, "pushed");
     assert.equal(h.episodes()[0]!.audioFileKey, ready.audioFileKey);
@@ -536,10 +545,11 @@ test("sends completion after the final review, records the daily result, and onl
   assert.equal(h.traces.generation[0]!.isLastEpisodeInTrack, true);
   assert.equal(h.fsrs().length, 2);
   h.controls.beforeCard = () => { throw new Error("Completion send interrupted"); };
-  await assert.rejects(h.daily(), /Completion send interrupted/);
+  await h.daily();
+  assert.match(String(h.traces.failures.at(-1)?.err), /Completion send interrupted/);
   assert.equal(h.tracks()[1]!.status, "active");
   h.controls.beforeCard = () => {};
-  await h.catchup();
+  await h.daily();
   assert.equal(h.tracks()[1]!.status, "completed");
   assert.equal(h.tracks()[1]!.lastDailyPushDate, "2030-01-02");
   assert.equal(h.lastCard().uuid, `history-daily-2030-01-02-complete-${current.id}`);
@@ -1082,4 +1092,237 @@ test("routes explicit asks, free text and unprompted audio, and renders current 
   for (const value of ["学习统计", "已复盘 1 / 5 集", "当前档位 L1", "到期记忆卡 1 张", "近 7 次平均分 4.00 / 4"]) {
     assert.ok(stats.includes(value), `Missing ${value}`);
   }
+});
+
+const secondUser = { chatId: "chat-two", openId: "user-two" };
+
+function settingsButtons(card: Record<string, unknown>) {
+  return cardElements(card).filter(({ tag }) => tag === "column_set").map((row) =>
+    (row.columns as { elements: { tag: string; type: string; text: { content: string };
+      behaviors: { value: LearningCardAction }[] }[] }[]).map(({ elements: [button] }) => {
+      assert.equal(button!.tag, "button");
+      return { label: button!.text.content, type: button!.type, value: button!.behaviors[0]!.value };
+    }));
+}
+
+test("help and pre-binding settings explain how to start without allocating a track or using AI", async (t) => {
+  for (const english of [false, true]) {
+    const h = harness(t, { english });
+    await h.message("/help");
+    const help = JSON.stringify(h.lastCard().card);
+    assert.equal(h.lastCard().card.schema, "2.0");
+    for (const command of ["/start", "/topic", "/now", "/skip", "/submit", "/ask", "/stats", "/time", "/settings", "/help"]) {
+      assert.ok(help.includes(command), command);
+    }
+    assert.equal(help.includes("/level"), english);
+    assert.match(help, /语音或文字/);
+    for (const cmd of ["/settings", "/time", "/time 0:00", "/time OFF"]) {
+      await h.message(cmd);
+      assert.match(h.lastText()!, /\/start.*\/topic/);
+    }
+    for (const cmd of ["/time 24:00", "/time 8:7", "/time 12:60", "/time 12:00 extra"]) {
+      await h.message(cmd);
+      assert.match(h.lastText()!, /\/time HH:MM/);
+    }
+    for (const cmd of ["/help all", "/settings all"]) {
+      await h.message(cmd);
+      assert.match(h.lastText()!, /无需参数/);
+    }
+    assert.deepEqual(h.tracks(), []);
+    assert.deepEqual(h.traces.structured, []);
+    assert.deepEqual(h.traces.asks, []);
+  }
+});
+
+test("settings callbacks refresh the original card, authorize the chat and retain settings across completion", async (t) => {
+  clock(t);
+  const h = harness(t, { english: true, episodes: 1 });
+  await h.message("/start");
+  await h.message("/settings");
+  const card = h.lastCard().card;
+  const rows = settingsButtons(card);
+  assert.deepEqual(rows.map((row) => row.map(({ label }) => label)),
+    [["07:00", "07:30", "08:00"], ["08:30", "21:00", "暂停自动推送"], ["L1", "L2", "L3", "L4"]]);
+  assert.match(JSON.stringify(card), /08:00（默认）/);
+  assert.deepEqual(rows.flat().filter(({ type }) => type === "primary").map(({ label }) => label), ["08:00", "L1"]);
+  assert.ok(!JSON.stringify(card).includes("select_static"));
+  for (const button of rows.flat()) assert.deepEqual(h.plugin.cardActionSchema!.parse(button.value), button.value);
+  for (const minute of [-2, 1440, 1.5]) {
+    assert.equal(h.plugin.cardActionSchema!.safeParse({ action: "set_push_time", minute }).success, false);
+  }
+  await h.message("/start", secondUser);
+  for (const value of [rows[0]![1]!.value, rows[2]![1]!.value]) {
+    assert.equal((await h.action(value, { ...owner, openId: secondUser.openId })).toast?.type, "error");
+  }
+  const time = await h.action(rows[0]![1]!.value);
+  assert.equal(time.toast?.type, "success");
+  assert.equal(settingsButtons(time.card!)[0]![1]!.type, "primary");
+  await h.message("/time");
+  assert.match(h.lastText()!, /07:30/);
+
+  h.controls.beforeCard = () => { throw new Error("Keep ready"); };
+  await assert.rejects(h.message("/now"), /Keep ready/);
+  const ready = h.episodes()[0]!;
+  assert.equal((await h.action(rows[2]![0]!.value)).toast?.type, "info");
+  assert.deepEqual(h.episodes()[0], ready);
+  const level = await h.action(rows[2]![1]!.value);
+  assert.equal(level.toast?.type, "success");
+  assert.equal(settingsButtons(level.card!)[2]![1]!.type, "primary");
+  assertReset(h.episodes()[0]!);
+  h.controls.beforeCard = () => {};
+  await h.message("/now");
+  await h.message("/skip");
+  assert.equal(h.tracks()[0]!.status, "completed");
+  const late = h.textMsg("/time 9:05");
+  await h.receive(late);
+  assert.ok(hasProcessedEvent(h.db, h.botId, late.messageId));
+  await h.action({ action: "set_level", level: "L3" });
+  await h.message("/settings");
+  assert.match(JSON.stringify(h.lastCard().card), /09:05/);
+  await h.message("/topic 第二专题");
+  assert.deepEqual(h.tracks().map(({ level, dailyPushMinute }) => [level, dailyPushMinute]),
+    [["L3", 545], ["L1", null], ["L3", 545]]);
+  const history = harness(t);
+  await history.message("/start");
+  await history.message("/settings");
+  assert.equal(settingsButtons(history.lastCard().card).length, 2);
+  assert.equal((await history.action({ action: "set_level", level: "L4" })).toast?.type, "error");
+  assert.equal(history.tracks()[0]!.level, null);
+});
+
+test("minute sweep isolates a failed recipient, custom and paused schedules, and same-day topic switches", async (t) => {
+  const setTime = clock(t, morning - 30 * 60_000);
+  const h = harness(t);
+  const paused = { openId: "paused", chatId: "chat-paused" };
+  for (const learner of [owner, secondUser, paused]) await h.message("/start", learner);
+  await h.message("/time 7:30", owner);
+  await h.message("/time oFf", paused);
+  h.controls.beforeCard = ({ chatId }) => { if (chatId === owner.chatId) throw new Error("delivery failed"); };
+  await h.ready();
+  assert.deepEqual(h.traces.attempts.map(({ chatId }) => chatId), [owner.chatId]);
+  setTime(morning);
+  await h.daily();
+  assert.deepEqual(h.traces.sent.map(({ chatId }) => chatId), [secondUser.chatId]);
+  assert.deepEqual(h.traces.failures.map(({ name, err, chatId }) => [name, String(err), chatId]), [
+    ["daily_push_user", "Error: delivery failed", undefined], ["daily_push_user", "Error: delivery failed", undefined],
+  ]);
+  h.controls.beforeCard = () => {};
+  await h.daily();
+  await h.message("/topic 新的一集");
+  await h.daily();
+  assert.deepEqual(h.traces.sent.map(({ chatId }) => chatId), [secondUser.chatId, owner.chatId]);
+  setTime(morning + day - 30 * 60_000);
+  await h.daily();
+  assert.equal(h.lastCard().chatId, owner.chatId);
+  setTime(morning + day);
+  await h.daily();
+  assert.deepEqual(h.traces.sent.map(({ chatId }) => chatId),
+    [secondUser.chatId, owner.chatId, owner.chatId, secondUser.chatId]);
+  assert.match(JSON.stringify(h.lastCard().card), /复习提醒/);
+});
+
+test("one learner's grading and transition locks leave another learner free to study and change settings", async (t) => {
+  clock(t);
+  const h = harness(t, { english: true });
+  const entered = waitPoint();
+  const release = waitPoint();
+  h.controls.beforeAI = async ({ system, user }) => {
+    if (system === "outline" && user === "专题 A") { entered.resolve(); await release.promise; }
+  };
+  const first = h.message("/topic 专题 A");
+  await entered.promise;
+  try {
+    await h.message("/topic 专题 B", secondUser);
+    await h.message("/now", secondUser);
+    await h.message("/now");
+    assert.match(h.lastText()!, /正在准备/);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  await h.message("/now");
+  await h.message("A 的答案");
+  const grading = waitPoint();
+  const finish = waitPoint();
+  h.controls.beforeAI = async ({ system }) => {
+    if (system === "review") { grading.resolve(); await finish.promise; }
+  };
+  await h.message("/submit");
+  await grading.promise;
+  try {
+    await h.message("/start", { ...owner, chatId: "busy-rebind" });
+    assert.equal(h.tracks().find(({ openId }) => openId === owner.openId)?.chatId, owner.chatId);
+    assert.equal((await h.action({ action: "set_level", level: "L2" })).toast?.type, "warning");
+    assert.equal((await h.action({ action: "set_push_time", minute: 450 })).toast?.type, "success");
+    await h.daily();
+    assert.deepEqual(h.traces.sent.filter(({ uuid }) => uuid).map(({ chatId }) => chatId), [secondUser.chatId]);
+    await h.message("/skip", secondUser);
+    assert.match(h.lastText()!, /已跳过/);
+    await h.message("/topic B 的新专题", secondUser);
+    await h.message("/level L2", secondUser);
+    assert.equal((await h.action({ action: "set_level", level: "L3" }, secondUser)).toast?.type, "success");
+    await h.message("/skip");
+    assert.match(h.lastText()!, /正在批改/);
+  } finally {
+    finish.resolve();
+    await h.drain();
+  }
+  assert.deepEqual(h.tracks().filter(({ status }) => status === "active").map(({ topic, level }) => [topic, level]),
+    [["专题 A", "L1"], ["B 的新专题", "L3"]]);
+});
+
+test("FSRS keys, old-card ratings, feedback, score and lapse windows stay within the learner", async (t) => {
+  clock(t);
+  const h = harness(t, { english: true, episodes: 9 });
+  h.controls.newKnowledge = () => [{ key: "shared", prompt: "题", reference: "答" }];
+  await h.message("/start");
+  await h.message("/start", secondUser);
+  for (const from of [owner, secondUser]) {
+    await h.message("/now", from);
+    assert.deepEqual(h.traces.generation.at(-1)!.dueCards, []);
+    await h.message("回答", from);
+    await h.message("/submit", from);
+    await h.drain();
+  }
+  const [alice, bob] = h.fsrs();
+  assert.deepEqual(h.fsrs().map(({ openId, cardKey }) => [openId, cardKey]),
+    [[owner.openId, "shared"], [secondUser.openId, "shared"]]);
+  assert.match((await h.action({ action: "submit_review", episodeId: bob!.episodeId! })).toast!.content, /已失效/);
+  h.controls.grade = () => ({
+    ...gradeFixture, dimensions: { comprehension: 4, grammar: 4, pronunciation: null },
+    reviewedCardRatings: [{ cardId: bob!.id, rating: 1 }, { cardId: alice!.id, rating: 4 }],
+  });
+  for (let i = 0; i < 6; i++) {
+    h.db.update(learningFsrsCards).set({ dueAt: morning }).where(eq(learningFsrsCards.id, alice!.id)).run();
+    await h.message("/now");
+    const input = h.traces.generation.at(-1)!;
+    assert.deepEqual(input.dueCards.map(({ id }) => id), [alice!.id]);
+    h.db.update(learningEpisodes).set({ dueCardIdsJson: JSON.stringify([alice!.id, bob!.id]) })
+      .where(eq(learningEpisodes.id, input.episode.id)).run();
+    await textReview(h);
+    assert.deepEqual(h.traces.reviews.at(-1)!.dueCardsUsed.map(({ id }) => id), [alice!.id]);
+  }
+  assert.deepEqual(h.fsrs()[1], bob);
+  const [aliceTrack, bobTrack] = h.tracks();
+  const confirm = (trackId: number, from = owner) => h.action({ action: "confirm_level_up", trackId, targetLevel: "L2" }, from);
+  assert.match((await confirm(bobTrack!.id, secondUser)).toast!.content, /未满足/);
+  assert.deepEqual(h.traces.levels.at(-1)!.recentScores, [4]);
+  assert.equal(h.traces.levels.at(-1)!.lapseRate14d, null);
+  assert.equal((await confirm(aliceTrack!.id)).toast?.type, "success");
+  await h.message("/stats", secondUser);
+  assert.match(JSON.stringify(h.lastCard().card), /到期记忆卡 1 张/);
+  assert.deepEqual(h.tracks().map(({ level }) => level), ["L2", "L1"]);
+  h.controls.grade = () => ({
+    ...gradeFixture, dimensions: { comprehension: 1, grammar: 1, pronunciation: null },
+  });
+  for (let i = 0; i < 3; i++) {
+    await h.message("/now", secondUser);
+    await h.message("B 的答案", secondUser);
+    await h.message("/submit", secondUser);
+    await h.drain();
+  }
+  assert.deepEqual(h.traces.levels.at(-1)!.recentScores, [1, 1, 1, 4]);
+  assert.deepEqual(h.tracks().map(({ easeMode }) => easeMode), [0, 1]);
+  await h.message("/stats", secondUser);
+  assert.match(JSON.stringify(h.lastCard().card), /近 7 次平均分 1.75/);
 });

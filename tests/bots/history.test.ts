@@ -51,7 +51,7 @@ const review = {
 
 const track: LearningTrack = {
   id: 1, botId: "history", ...owner, topic: "楚汉争霸", level: null, levelStartedAt: null, easeMode: 0,
-  status: "active", lastDailyPushDate: null, createdAt: now, updatedAt: now,
+  status: "active", dailyPushMinute: null, lastDailyPushDate: null, createdAt: now, updatedAt: now,
 };
 const episode: LearningEpisode = {
   id: 2, trackId: track.id, botId: track.botId, orderIndex: 2, title: "鸿门宴", focusSummary: "双方选择与力量对比",
@@ -62,7 +62,7 @@ const episode: LearningEpisode = {
   pushedAt: now, completedAt: null,
 };
 const dueCard: LearningFsrsCard = {
-  id: 13, trackId: track.id, botId: track.botId, episodeId: 1, cardKey: "enter-guanzhong",
+  id: 13, trackId: track.id, botId: track.botId, openId: owner.openId, episodeId: 1, cardKey: "enter-guanzhong",
   prompt: "先入关产生了什么影响？", reference: "先入关改变了谈判形势。",
   dueAt: now, stability: 0, difficulty: 0, elapsedDays: 0, scheduledDays: 0,
   reps: 0, lapses: 0, state: 0, lastReviewAt: null, learningSteps: 0,
@@ -221,7 +221,7 @@ test("history plugin runs binding, mixed and text reviews, skipped episodes, FSR
   assert.equal(plugin.id, "history");
   assert.equal(plugin.appId, options.appId);
   assert.equal(plugin.appSecret, options.appSecret);
-  assert.equal(plugin.schedules?.find(({ name }) => name === "daily_push")?.cron, options.cronPush);
+  assert.equal(plugin.schedules?.find(({ name }) => name === "daily_push")?.cron, "* * * * *");
 
   const outlines: PromptSpec[] = [];
   const episodes: PromptSpec[] = [];
@@ -231,13 +231,17 @@ test("history plugin runs binding, mixed and text reviews, skipped episodes, FSR
   const voices: VoiceConfig[] = [];
   const cards: Record<string, unknown>[] = [];
   const texts: string[] = [];
-  const background: (() => Promise<void>)[] = [];
+  const background: Promise<void>[] = [];
   const remediationNote = "补讲最初的决定如何影响后续结盟。";
   let ratedOldCards: { cardId: number; rating: number }[] = [];
 
   const ctx: PlatformContext = {
     botId: plugin.id, db, logger: pino({ level: "silent" }),
-    runInBackground(_name, work) { background.push(work); },
+    runInBackground(_name, work) {
+      const task = Promise.resolve().then(work);
+      background.push(task);
+      return task;
+    },
     ai: {
       withTempWorkDir,
       async generateStructured(prompt, schema) {
@@ -304,7 +308,7 @@ test("history plugin runs binding, mixed and text reviews, skipped episodes, FSR
   };
   const drain = async () => {
     assert.equal(background.length, 1);
-    await background.shift()!();
+    await background.shift()!;
   };
   const tracks = () => db.select().from(learningTracks).orderBy(asc(learningTracks.id)).all();
   const course = (trackId: number) => db.select().from(learningEpisodes).where(eq(learningEpisodes.trackId, trackId))

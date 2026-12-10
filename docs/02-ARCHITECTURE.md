@@ -1,10 +1,10 @@
 # 顶层架构设计
 
-M0 实施前基线。两个飞书 Bot 和调度任务运行在同一 Node.js 进程。外部 I/O 由平台适配器承接，SQLite WAL 持久化学习状态。
+两个飞书 Bot 和调度任务运行在同一 Node.js 进程。外部 I/O 由平台适配器承接，SQLite WAL 持久化学习状态。
 
 ## 1. 装配与运行边界
 
-`src/main.ts` 读取配置，打开数据库并运行迁移，装配平台服务，注册历史与英语插件并启动各自的 `WSClient`。飞书应用独立持有凭证和聊天资源，学习记录按 `bot_id` 隔离。
+`src/main.ts` 读取配置，打开数据库并运行迁移，装配平台服务，注册历史与英语插件并启动各自的 `WSClient`。飞书应用独立持有凭证和聊天资源，学习记录按 `(bot_id, open_id)` 隔离。每位用户的当前轨道保存推送会话与个人设置。
 
 ```mermaid
 flowchart TB
@@ -75,9 +75,11 @@ stateDiagram-v2
     skipped --> [*]
 ```
 
-切换专题归档旧活跃轨道，已完成记录和卡片保留。防漏听只针对当前活跃轨道。已完成复盘的反馈可按库内结果重发。
+切换专题仅归档本人的旧活跃轨道，已完成记录和卡片保留。防漏听只针对当前活跃轨道。已完成复盘的反馈可按库内结果重发。
 
-### 4.2 每日 08:00 生成即推与断点恢复
+### 4.2 每日按用户推送与断点恢复
+
+每个 Bot 的启动巡检和每分钟定时任务共用一个巡检锁。逐人串行处理时重新读取轨道和上海时间，生成、发送和批改锁按用户独立。单人失败由 runtime 记录 ERROR 后继续下一位，下一轮可重试。
 
 ```mermaid
 sequenceDiagram
@@ -86,10 +88,10 @@ sequenceDiagram
     participant DB as SQLite
     participant AI as 平台 AI
     participant Feishu as 飞书网关
-    Cron->>Engine: 到达每日时刻或触发启动及每 15 分钟巡检
-    Engine->>DB: 查活跃轨道和 botId 当日推送记录
-    alt 无活跃轨道、尚未到点或当日已推
-        Engine-->>Cron: 本次结束
+    Cron->>Engine: 就绪或触发每分钟巡检
+    Engine->>DB: 逐人查当前轨道、推送设置及本人各轨道当日记录
+    alt 忙碌、无活跃轨道、已暂停、尚未到点或当日已推
+        Engine-->>Cron: 跳过该用户
     else 有待复盘剧集
         Engine->>Feishu: 发送提醒卡
         Engine->>DB: 成功后登记当日推送

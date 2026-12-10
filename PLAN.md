@@ -26,7 +26,7 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 ## M3 · 学习闭环引擎
 
 - 文件白名单为 `src/capabilities/learning/{strategy,fsrs,repository,cards,commands,engine}.ts`、`tests/learning/{fsrs,engine-fsm}.test.ts`。交接时锁定 `LearningStrategy`。
-- 用内存 SQLite 和 AI/飞书替身验证首次绑定、专题、08:00 单阶段生成即推、防漏听、启动巡检与 15 分钟补跑、按 Bot/自然日幂等和完结状态。断开发卡后从同一 `ready` 复用 `file_key`，断开反馈后重发已落库结果。验证越权旧卡、提交批次快照及防双击、跳过与补讲顺延、FSRS 完成事务和到期卡白名单。
+- 用内存 SQLite 和 AI/飞书替身验证首次绑定、专题、08:00 单阶段生成即推、防漏听、启动与定时补跑、按上海自然日幂等和完结状态。断开发卡后从同一 `ready` 复用 `file_key`，断开反馈后重发已落库结果。验证越权旧卡、提交批次快照及防双击、跳过与补讲顺延、FSRS 完成事务和到期卡白名单。
 
 ## M4 · 历史随身听
 
@@ -49,6 +49,13 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 3. 发语音、文字、语音，点【提交批改】，3 秒内收到 Toast，随后验证反馈与 FSRS；英语另完成一次纯文字复盘，确认无发音分。
 4. 保留未复盘剧集，触发下一日定时或补跑，验证提醒卡与零生成调用，点【跳过】后验证下一集推进。
 5. 按[恢复演练](./docs/04-SETUP-AND-OPERATIONS.md#8-恢复演练)验证发卡断点、反馈重发与音频临时目录回收。
+
+## T1 · 多用户隔离与飞书原生设置
+
+- 基线 `bf22fda`。同 Bot 按 openId 隔离活跃轨道、批改与投递锁、记忆和成绩。启动及每分钟巡检按用户设置推送，失败可逐人重试。
+- 保留五张业务表。迁移 0001 从旧轨道回填 FSRS 归属，原卡 ID 与复习状态保留，孤儿卡触发事务回滚。
+- 飞书入口包括 `/help`、`/time` 和 `/settings`。[运维指南 §2.4](./docs/04-SETUP-AND-OPERATIONS.md#24-飞书机器人自定义菜单配置清单)列出双 Bot 菜单配置。
+- 本轮本地验收为 `pnpm typecheck && pnpm test && pnpm build`，覆盖旧库迁移、跨用户并发、推送故障隔离、英语评分、卡片回调与后台任务契约。
 
 ## 里程碑执行交接账本（Execution Ledger）
 

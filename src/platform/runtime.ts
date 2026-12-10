@@ -75,7 +75,7 @@ export class PlatformRuntime {
       logger: botLogger,
       feishu: gateway.messenger,
       runInBackground: (taskName, fn, failureChatId) => {
-        void this.track(async () => {
+        return this.track(async () => {
           try {
             await fn();
           } catch (err) {

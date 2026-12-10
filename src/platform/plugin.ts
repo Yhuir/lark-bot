@@ -64,7 +64,7 @@ export interface PlatformContext {
    * 注册受优雅关闭追踪的后台异步任务（用于 3s 卡片快返后的耗时批改）。
    * 内部顶层统一捕获未处理异常：记录 ERROR 日志并可选向 failureChatId 发送明确失败提示。
    */
-  runInBackground(taskName: string, fn: () => Promise<void>, failureChatId?: string): void;
+  runInBackground(taskName: string, fn: () => Promise<void>, failureChatId?: string): Promise<void>;
 }
 
 export interface FeishuBotPlugin<TCardAction = unknown> {

@@ -167,12 +167,16 @@ function harness(t: TestContext, initialTime = now) {
   const voices: VoiceConfig[] = [];
   const cards: Record<string, unknown>[] = [];
   const texts: string[] = [];
-  const background: (() => Promise<void>)[] = [];
+  const background: Promise<void>[] = [];
   const controls: { grade: ReviewGradeResult; failCard: boolean } = { grade: review, failCard: false };
   let uploadCount = 0;
   const ctx: PlatformContext = {
     botId: plugin.id, db, logger: pino({ level: "silent" }),
-    runInBackground(_name, work) { background.push(work); },
+    runInBackground(_name, work) {
+      const task = Promise.resolve().then(work);
+      background.push(task);
+      return task;
+    },
     ai: {
       withTempWorkDir,
       async generateStructured(prompt, schema) {
@@ -235,7 +239,7 @@ function harness(t: TestContext, initialTime = now) {
   const action = (value: LearningCardAction, messageId: string) => plugin.onCardAction!(ctx, { ...envelope(), messageId, value });
   const drain = async () => {
     assert.equal(background.length, 1);
-    await background.shift()!();
+    await background.shift()!;
   };
   const textReview = async (overrides: Partial<ReviewGradeResult> = {}) => {
     controls.grade = { ...review, ...overrides };
@@ -281,7 +285,7 @@ test("english plugin integrates blind listening, both scoring modes, FSRS and pe
   assert.equal(h.plugin.id, "english");
   assert.equal(h.plugin.appId, options.appId);
   assert.equal(h.plugin.appSecret, options.appSecret);
-  assert.ok(h.plugin.schedules?.some(({ cron }) => cron === options.cronPush));
+  assert.ok(h.plugin.schedules?.some(({ cron }) => cron === "* * * * *"));
   await h.message("/start");
   const firstTrack = h.track();
   assert.equal(firstTrack.topic, "日常生活恢复");

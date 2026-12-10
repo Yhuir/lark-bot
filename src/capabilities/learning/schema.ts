@@ -11,11 +11,12 @@ export const learningTracks = sqliteTable("learning_tracks", {
   levelStartedAt: integer("level_started_at"),
   easeMode: integer("ease_mode").$type<0 | 1>().notNull().default(0),
   status: text("status", { enum: ["active", "completed", "archived"] }).notNull().default("active"),
+  dailyPushMinute: integer("daily_push_minute"),
   lastDailyPushDate: text("last_daily_push_date"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 }, (table) => [
-  uniqueIndex("uq_tracks_active_bot").on(table.botId).where(sql`${table.status} = 'active'`),
+  uniqueIndex("uq_tracks_active_bot_user").on(table.botId, table.openId).where(sql`${table.status} = 'active'`),
 ]);
 
 export const learningEpisodes = sqliteTable("learning_episodes", {
@@ -65,6 +66,7 @@ export const learningSubmissions = sqliteTable("learning_submissions", {
 export const learningFsrsCards = sqliteTable("learning_fsrs_cards", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   botId: text("bot_id").notNull(),
+  openId: text("open_id").notNull(),
   trackId: integer("track_id").notNull().references(() => learningTracks.id),
   episodeId: integer("episode_id").references(() => learningEpisodes.id),
   cardKey: text("card_key").notNull(),
@@ -81,8 +83,8 @@ export const learningFsrsCards = sqliteTable("learning_fsrs_cards", {
   lastReviewAt: integer("last_review_at"),
   learningSteps: integer("learning_steps").notNull().default(0),
 }, (table) => [
-  unique("uq_fsrs_bot_card_key").on(table.botId, table.cardKey),
-  index("idx_fsrs_bot_due").on(table.botId, table.dueAt),
+  unique("uq_fsrs_bot_user_card_key").on(table.botId, table.openId, table.cardKey),
+  index("idx_fsrs_bot_user_due").on(table.botId, table.openId, table.dueAt),
 ]);
 
 export type LearningTrack = typeof learningTracks.$inferSelect;

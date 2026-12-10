@@ -29,13 +29,27 @@ const lapseWindowMs = 14 * 86_400_000;
 export class LearningRepository {
   constructor(private readonly db: AppDb, private readonly botId: string) {}
 
-  activeTrack() {
-    return this.db.select().from(learningTracks)
-      .where(and(eq(learningTracks.botId, this.botId), eq(learningTracks.status, "active"))).get();
+  private userTracks(openId: string) {
+    return and(eq(learningTracks.botId, this.botId), eq(learningTracks.openId, openId));
   }
 
-  latestTrack() {
-    return this.db.select().from(learningTracks).where(eq(learningTracks.botId, this.botId))
+  private userCards(openId: string) {
+    return and(eq(learningFsrsCards.botId, this.botId), eq(learningFsrsCards.openId, openId));
+  }
+
+  listActiveTracks() {
+    return this.db.select().from(learningTracks)
+      .where(and(eq(learningTracks.botId, this.botId), eq(learningTracks.status, "active")))
+      .orderBy(asc(learningTracks.id)).all();
+  }
+
+  activeTrack(openId: string) {
+    return this.db.select().from(learningTracks)
+      .where(and(this.userTracks(openId), eq(learningTracks.status, "active"))).get();
+  }
+
+  latestTrack(openId: string) {
+    return this.db.select().from(learningTracks).where(this.userTracks(openId))
       .orderBy(desc(learningTracks.id)).get();
   }
 
@@ -53,15 +67,15 @@ export class LearningRepository {
 
   createTrack(
     owner: Pick<InboundMessage, "chatId" | "openId" | "messageId">,
-    previousTrack: LearningTrack | undefined,
     topic: string,
     defaultLevel: string | null,
     outline: readonly GeneratedOutlineItem[],
     now: number,
   ) {
     return this.write(now, owner.messageId, (tx) => {
+      const previousTrack = this.latestTrack(owner.openId);
       tx.update(learningTracks).set({ status: "archived", updatedAt: now })
-        .where(and(eq(learningTracks.botId, this.botId), eq(learningTracks.status, "active"))).run();
+        .where(and(this.userTracks(owner.openId), eq(learningTracks.status, "active"))).run();
       const level = previousTrack ? previousTrack.level : defaultLevel;
       const track = tx.insert(learningTracks).values({
         botId: this.botId,
@@ -70,6 +84,7 @@ export class LearningRepository {
         topic,
         level,
         levelStartedAt: previousTrack ? previousTrack.levelStartedAt : level === null ? null : now,
+        dailyPushMinute: previousTrack?.dailyPushMinute,
         easeMode: previousTrack?.easeMode ?? 0,
         createdAt: now,
         updatedAt: now,
@@ -81,9 +96,9 @@ export class LearningRepository {
     });
   }
 
-  hasDailyPush(date: string): boolean {
+  hasDailyPush(openId: string, date: string): boolean {
     return this.db.select({ id: learningTracks.id }).from(learningTracks).where(and(
-      eq(learningTracks.botId, this.botId), eq(learningTracks.lastDailyPushDate, date),
+      this.userTracks(openId), eq(learningTracks.lastDailyPushDate, date),
     )).get() !== undefined;
   }
 
@@ -138,17 +153,17 @@ export class LearningRepository {
     };
   }
 
-  dueCards(now: number, limit: number) {
+  dueCards(openId: string, now: number, limit: number) {
     return this.db.select().from(learningFsrsCards)
-      .where(and(eq(learningFsrsCards.botId, this.botId), lte(learningFsrsCards.dueAt, now)))
+      .where(and(this.userCards(openId), lte(learningFsrsCards.dueAt, now)))
       .orderBy(asc(learningFsrsCards.dueAt), asc(learningFsrsCards.id)).limit(limit).all();
   }
 
-  dueCardsUsed(episode: LearningEpisode, reader: Pick<AppDb, "select"> = this.db) {
+  dueCardsUsed(openId: string, episode: LearningEpisode, reader: Pick<AppDb, "select"> = this.db) {
     const ids = JSON.parse(episode.dueCardIdsJson as string) as number[];
     if (ids.length === 0) return [];
     const cards = reader.select().from(learningFsrsCards)
-      .where(and(eq(learningFsrsCards.botId, this.botId), inArray(learningFsrsCards.id, ids))).all();
+      .where(and(this.userCards(openId), inArray(learningFsrsCards.id, ids))).all();
     const cardsById = new Map(cards.map((card) => [card.id, card]));
     return [...new Set(ids)].flatMap((id) => cardsById.get(id) ?? []);
   }
@@ -183,6 +198,14 @@ export class LearningRepository {
   ) {
     tx.update(learningTracks).set({ ...values, updatedAt: now })
       .where(and(eq(learningTracks.id, trackId), eq(learningTracks.botId, this.botId))).run();
+  }
+
+  updateDailyPushMinute(trackId: number, minute: number, now: number, messageId?: string) {
+    this.write(now, messageId, (tx) => this.updateTrack(tx, trackId, now, { dailyPushMinute: minute }));
+  }
+
+  updateTrackChat(trackId: number, chatId: string, now: number, messageId?: string) {
+    this.write(now, messageId, (tx) => this.updateTrack(tx, trackId, now, { chatId }));
   }
 
   markReminderSent(trackId: number, date: string, now: number) {
@@ -235,11 +258,11 @@ export class LearningRepository {
     )).orderBy(...submissionOrder).all();
   }
 
-  feedbackEpisode(owner: Pick<LearningTrack, "chatId" | "openId">, episodeId?: number) {
+  feedbackEpisode(openId: string, episodeId?: number) {
     return this.db.select(getTableColumns(learningEpisodes)).from(learningEpisodes)
       .innerJoin(learningTracks, eq(learningTracks.id, learningEpisodes.trackId)).where(and(
       eq(learningEpisodes.botId, this.botId), eq(learningEpisodes.status, "completed"),
-      eq(learningTracks.botId, this.botId), eq(learningTracks.chatId, owner.chatId), eq(learningTracks.openId, owner.openId),
+      this.userTracks(openId),
       isNotNull(learningEpisodes.feedbackJson),
       episodeId === undefined ? undefined : eq(learningEpisodes.id, episodeId),
     )).orderBy(desc(learningEpisodes.completedAt), desc(learningEpisodes.id)).get();
@@ -251,7 +274,7 @@ export class LearningRepository {
   ) {
     const timestamp = now.getTime();
     return this.write(timestamp, messageId, (tx) => {
-      const dueCards = new Map(this.dueCardsUsed(episode, tx).map((card) => [card.id, card]));
+      const dueCards = new Map(this.dueCardsUsed(track.openId, episode, tx).map((card) => [card.id, card]));
       const ratings: ReviewGradeResult["reviewedCardRatings"][number][] = [];
 
       for (const rating of grade.reviewedCardRatings) {
@@ -261,7 +284,7 @@ export class LearningRepository {
         ratings.push(rating);
         const next = scheduleReview(toFsrsCard(card), rating.rating, now);
         tx.update(learningFsrsCards).set(toMemoryState(next))
-          .where(and(eq(learningFsrsCards.botId, this.botId), eq(learningFsrsCards.id, card.id))).run();
+          .where(and(this.userCards(track.openId), eq(learningFsrsCards.id, card.id))).run();
       }
 
       const feedback: ReviewGradeResult = { ...grade, reviewedCardRatings: ratings };
@@ -276,10 +299,10 @@ export class LearningRepository {
       const initial = toMemoryState(createInitialCard(now));
       for (const item of [...knowledge, ...(feedback.extraCardsToCreate ?? [])]) {
         tx.insert(learningFsrsCards).values({
-          botId: this.botId, trackId: track.id, episodeId: episode.id, cardKey: item.key,
+          botId: this.botId, openId: track.openId, trackId: track.id, episodeId: episode.id, cardKey: item.key,
           prompt: item.prompt, reference: item.reference, ...initial,
         }).onConflictDoUpdate({
-          target: [learningFsrsCards.botId, learningFsrsCards.cardKey],
+          target: [learningFsrsCards.botId, learningFsrsCards.openId, learningFsrsCards.cardKey],
           set: { prompt: item.prompt, reference: item.reference },
         }).run();
       }
@@ -304,8 +327,9 @@ export class LearningRepository {
   }
 
   private recentScores(track: LearningTrack, reader: Pick<AppDb, "select">) {
-    return reader.select({ score: learningEpisodes.reviewScore }).from(learningEpisodes).where(and(
-      eq(learningEpisodes.botId, this.botId), eq(learningEpisodes.status, "completed"),
+    return reader.select({ score: learningEpisodes.reviewScore }).from(learningEpisodes)
+      .innerJoin(learningTracks, eq(learningTracks.id, learningEpisodes.trackId)).where(and(
+      this.userTracks(track.openId), eq(learningEpisodes.botId, this.botId), eq(learningEpisodes.status, "completed"),
       isNotNull(learningEpisodes.reviewScore),
       track.level === null ? undefined : and(
         eq(learningEpisodes.generatedLevel, track.level),
@@ -315,11 +339,12 @@ export class LearningRepository {
       .map(({ score }) => score as number);
   }
 
-  private lapseRate14d(now: number, reader: Pick<AppDb, "select">): number | null {
+  private lapseRate14d(openId: string, now: number, reader: Pick<AppDb, "select">): number | null {
     const episodes = reader.select({
       feedbackJson: learningEpisodes.feedbackJson, dueCardIdsJson: learningEpisodes.dueCardIdsJson,
-    }).from(learningEpisodes).where(and(
-      eq(learningEpisodes.botId, this.botId), eq(learningEpisodes.status, "completed"),
+    }).from(learningEpisodes)
+      .innerJoin(learningTracks, eq(learningTracks.id, learningEpisodes.trackId)).where(and(
+      this.userTracks(openId), eq(learningEpisodes.botId, this.botId), eq(learningEpisodes.status, "completed"),
       gte(learningEpisodes.completedAt, now - lapseWindowMs),
       isNotNull(learningEpisodes.feedbackJson), isNotNull(learningEpisodes.dueCardIdsJson),
     )).all();
@@ -346,7 +371,7 @@ export class LearningRepository {
       currentLevel: track.level,
       currentEaseMode: track.easeMode === 1,
       recentScores: this.recentScores(track, reader),
-      lapseRate14d: this.lapseRate14d(now, reader),
+      lapseRate14d: this.lapseRate14d(track.openId, now, reader),
     });
   }
 
@@ -361,7 +386,7 @@ export class LearningRepository {
 
   stats(track: LearningTrack, now: number) {
     const { due } = this.db.select({ due: count() }).from(learningFsrsCards)
-      .where(and(eq(learningFsrsCards.botId, this.botId), lte(learningFsrsCards.dueAt, now))).get()!;
+      .where(and(this.userCards(track.openId), lte(learningFsrsCards.dueAt, now))).get()!;
     const scores = this.recentScores(track, this.db);
     return {
       ...this.trackProgress(track.id), due,

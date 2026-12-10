@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import {
   learningEpisodes, learningFsrsCards, learningSubmissions, learningTracks,
 } from "../../src/capabilities/learning/schema.js";
@@ -78,7 +79,7 @@ function withFileDb(check: (db: AppDb) => void): void {
   }
 }
 
-test("opens a real file in WAL mode and applies the single five-table migration twice safely", () => {
+test("opens a real file in WAL mode and applies the five-table migrations twice safely", () => {
   withFileDb((db) => {
     runMigrations(db);
     const sqlite = db.$client;
@@ -95,7 +96,7 @@ test("opens a real file in WAL mode and applies the single five-table migration 
     assert.deepEqual(applicationTables, [
       "learning_episodes", "learning_fsrs_cards", "learning_submissions", "learning_tracks", "processed_events",
     ]);
-    assert.deepEqual(sqlite.prepare('SELECT count(*) AS total FROM "__drizzle_migrations"').get(), { total: 1 });
+    assert.deepEqual(sqlite.prepare('SELECT count(*) AS total FROM "__drizzle_migrations"').get(), { total: 2 });
   });
 });
 
@@ -141,7 +142,7 @@ test("enforces foreign keys and scoped unique keys in the migrated tables", () =
     });
 
     const card = {
-      botId: "history", trackId: history.id, cardKey: "key", prompt: "question", reference: "answer", dueAt: 1,
+      botId: "history", openId: history.openId, trackId: history.id, cardKey: "key", prompt: "question", reference: "answer", dueAt: 1,
     };
     assert.equal(db.insert(learningFsrsCards).values(card).returning().get().episodeId, null);
     assert.throws(() => db.insert(learningFsrsCards).values(card).run(), { code: "SQLITE_CONSTRAINT_UNIQUE" });
@@ -152,8 +153,8 @@ test("enforces foreign keys and scoped unique keys in the migrated tables", () =
     assert.throws(() => db.insert(learningFsrsCards).values({ ...card, cardKey: "other", episodeId: -1 }).run(), {
       code: "SQLITE_CONSTRAINT_FOREIGNKEY",
     });
-    const dueIndex = db.$client.prepare<[], { name: string }>("PRAGMA index_info('idx_fsrs_bot_due')").all();
-    assert.deepEqual(dueIndex.map(({ name }) => name), ["bot_id", "due_at"]);
+    const dueIndex = db.$client.prepare<[], { name: string }>("PRAGMA index_info('idx_fsrs_bot_user_due')").all();
+    assert.deepEqual(dueIndex.map(({ name }) => name), ["bot_id", "open_id", "due_at"]);
   });
 });
 
@@ -178,4 +179,51 @@ test("deduplicates per Bot, rolls back with the caller, and expires events older
     assert.equal(hasProcessedEvent(db, "history", "message"), false);
     assert.equal(hasProcessedEvent(db, "english", "message"), true);
   });
+});
+
+test("upgrades populated 0000 atomically, backfills card owners and preserves every FSRS field", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lark-legacy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "meta"));
+  const journal = JSON.parse(readFileSync(new URL("../../drizzle/meta/_journal.json", import.meta.url), "utf8"));
+  writeFileSync(join(dir, "meta/_journal.json"), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 1) }));
+  copyFileSync(new URL("../../drizzle/0000_initial.sql", import.meta.url), join(dir, "0000_initial.sql"));
+  const db = openDb(join(dir, "legacy.db"));
+  const sqlite = db.$client;
+  t.after(() => sqlite.close());
+  migrate(db, { migrationsFolder: dir });
+  sqlite.exec(`
+    INSERT INTO learning_tracks (id, bot_id, open_id, chat_id, topic, status, created_at, updated_at)
+    VALUES (10,'history','alice','a','old','archived',1,1), (20,'history','bob','b','current','active',2,2);
+    INSERT INTO learning_episodes (id,track_id,bot_id,order_index,title,focus_summary,due_card_ids_json)
+    VALUES (71,10,'history',1,'episode','focus','[42]');
+    INSERT INTO learning_fsrs_cards (id,bot_id,track_id,episode_id,card_key,prompt,reference,due_at,
+      stability,difficulty,elapsed_days,scheduled_days,reps,lapses,state,last_review_at,learning_steps)
+    VALUES (42,'history',10,71,'key','prompt','ref',9100,4.25,3.75,8,12,19,2,3,8100,1),
+           (81,'history',20,NULL,'other','q','r',9200,0,0,0,0,0,0,0,NULL,0);
+  `);
+  const cards = () => sqlite.prepare<[], Record<string, unknown>>("SELECT * FROM learning_fsrs_cards ORDER BY id").all();
+  const versions = () => sqlite.prepare("SELECT count(*) FROM __drizzle_migrations").pluck().get();
+  const before = cards();
+  const episodes = sqlite.prepare("SELECT * FROM learning_episodes").all();
+  // A bot mismatch is a logical orphan even when the numeric foreign key is valid.
+  sqlite.exec("UPDATE learning_fsrs_cards SET bot_id='english' WHERE id=81");
+  const orphaned = cards();
+  assert.throws(() => runMigrations(db), (error: unknown) => {
+    assert.ok(error instanceof Error && error.cause instanceof Error);
+    assert.match(error.cause.message, /NOT NULL constraint failed: __new_learning_fsrs_cards.open_id/);
+    return true;
+  });
+  assert.equal(versions(), 1);
+  assert.deepEqual(cards(), orphaned);
+  assert.equal(sqlite.prepare("SELECT name FROM sqlite_master WHERE name='uq_tracks_active_bot'").pluck().get(),
+    "uq_tracks_active_bot");
+  assert.equal(sqlite.prepare("SELECT name FROM pragma_table_info('learning_tracks') WHERE name='daily_push_minute'").get(), undefined);
+  sqlite.exec("UPDATE learning_fsrs_cards SET bot_id='history' WHERE id=81");
+  runMigrations(db);
+  assert.equal(versions(), 2);
+  assert.deepEqual(cards(), [{ ...before[0], open_id: "alice" }, { ...before[1], open_id: "bob" }]);
+  assert.deepEqual(sqlite.prepare("SELECT * FROM learning_episodes").all(), episodes);
+  assert.deepEqual(sqlite.prepare("SELECT daily_push_minute FROM learning_tracks").pluck().all(), [null, null]);
+  assert.deepEqual(sqlite.pragma("foreign_key_check"), []);
 });

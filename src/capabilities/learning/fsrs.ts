@@ -2,7 +2,7 @@ import { createEmptyCard, fsrs, generatorParameters, Rating, type Card } from "t
 import type { LearningFsrsCard } from "./schema.js";
 import type { ReviewGradeResult } from "./strategy.js";
 
-type MemoryState = Omit<LearningFsrsCard, "id" | "botId" | "trackId" | "episodeId" | "cardKey" | "prompt" | "reference">;
+type MemoryState = Omit<LearningFsrsCard, "id" | "botId" | "openId" | "trackId" | "episodeId" | "cardKey" | "prompt" | "reference">;
 
 const scheduler = fsrs(generatorParameters({ enable_fuzz: true }));
 const ratings = { 1: Rating.Again, 2: Rating.Hard, 3: Rating.Good, 4: Rating.Easy } as const;

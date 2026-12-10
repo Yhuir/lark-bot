@@ -410,6 +410,7 @@ test("uses SDK OPUS upload and one writeFile per resource in the caller's direct
 test("background failures are isolated and a failed notification is logged without rejecting the callback", async (t) => {
   const h = harness(t);
   const finish = deferred();
+  let patrol: Promise<void> | undefined;
   const toast = { type: "info", content: "已受理" } as const;
   h.runtime.register({
     ...credentials("history"),
@@ -420,7 +421,7 @@ test("background failures are isolated and a failed notification is logged witho
         await finish.promise;
         throw new Error("review failed");
       }, action.chatId);
-      ctx.runInBackground("patrol", async () => { throw new Error("patrol failed"); });
+      patrol = ctx.runInBackground("patrol", async () => { throw new Error("patrol failed"); });
       return { toast };
     },
   });
@@ -428,6 +429,9 @@ test("background failures are isolated and a failed notification is logged witho
   h.createMessage.mock.mockImplementationOnce(async () => { throw new Error("SDK unavailable"); });
   try {
     assert.deepEqual(await h.action({ command: "review" }), { toast });
+    assert.ok(patrol instanceof Promise);
+    assert.equal(await patrol, undefined);
+    assert.ok(h.logs.some((log) => log.taskName === "patrol" && log.level === 50));
     assert.equal(h.createMessage.mock.callCount(), 0);
   } finally {
     finish.release();
