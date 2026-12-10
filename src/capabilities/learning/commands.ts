@@ -11,16 +11,19 @@ type LearningCommand =
   | { kind: "level"; level: LearningLevel }
   | { kind: "invalid"; reason: string };
 
-const courseMenuCommands = new Map([
+const menuCommands = new Map([
+  ["听今日课程", "/now"],
   ["提交批改", "/submit"],
   ["跳过本集", "/skip"],
   ["切换专题", "/topic"],
   ["学习进度", "/stats"],
+  ["学习设置", "/settings"],
+  ["使用帮助", "/help"],
 ]);
 
 export function parseLearningCommand(text: string): LearningCommand | null {
   const message = text.trim();
-  const input = courseMenuCommands.get(message) ?? message;
+  const input = menuCommands.get(message) ?? message;
   if (!input.startsWith("/")) return null;
   const boundary = input.search(/\s/);
   const command = boundary === -1 ? input.slice(1) : input.slice(1, boundary);
