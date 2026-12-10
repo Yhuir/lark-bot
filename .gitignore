@@ -5,3 +5,6 @@ data/
 .env
 .env.*
 !.env.example
+logs/
+backups/
+.deploy.local.env

@@ -17,7 +17,8 @@
     "smoke": "tsx scripts/smoke.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
-    "db:studio": "drizzle-kit studio"
+    "db:studio": "drizzle-kit studio",
+    "deploy:win": "bash scripts/deploy-remote.sh"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",

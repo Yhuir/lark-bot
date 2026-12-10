@@ -1,0 +1,210 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [switch]$Install,
+    [string]$ServiceName = "LarkBot",
+    [string]$Branch = "main",
+    [int]$BackupKeep = 7
+)
+
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+if (-not [Console]::IsOutputRedirected) {
+    [Console]::OutputEncoding = $OutputEncoding
+}
+$RepoDir = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $RepoDir
+
+function Invoke-Step([string]$Command, [string[]]$Arguments) {
+    $ErrorActionPreference = "Continue"
+    & $Command @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Command $($Arguments[0]) failed (exit $LASTEXITCODE)." }
+}
+
+function Invoke-Nssm([string[]]$Arguments) {
+    # PS 5.1 loses nested quotes in native arguments. Encode each argv element
+    # explicitly, including the literal quotes NSSM must store in AppParameters.
+    $quoted = foreach ($arg in $Arguments) {
+        '"' + (($arg -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new($NssmExe, ($quoted -join ' '))
+    $info.UseShellExecute = $false
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        if (-not $process.WaitForExit(25000)) {
+            $process.Kill() # Only the NSSM command-line client.
+            throw "Timed out running nssm $($Arguments[0]) for $ServiceName."
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "nssm $($Arguments[0]) for $ServiceName failed (exit $($process.ExitCode))."
+        }
+    } finally { $process.Dispose() }
+}
+
+function Get-LogBaseline([string]$Stem) {
+    $path = Join-Path $LogDir "$Stem.log"
+    $length = 0L
+    if (Test-Path -LiteralPath $path -PathType Leaf) { $length = (Get-Item -LiteralPath $path).Length }
+    @{
+        Path = $path
+        Length = $length
+        Pattern = "$Stem-*.log"
+        Archives = @(Get-ChildItem -LiteralPath $LogDir -Filter "$Stem-*.log" -File -Name)
+    }
+}
+
+function Read-StartupLog($Baseline) {
+    # If NSSM rotated during startup, the first new archive owns the old offset.
+    $files = @(Get-ChildItem -LiteralPath $LogDir -Filter $Baseline.Pattern -File |
+        Where-Object { $_.Name -notin $Baseline.Archives } | Sort-Object Name |
+        Select-Object -ExpandProperty FullName)
+    $offset = $Baseline.Length
+    $text = [Text.StringBuilder]::new()
+    foreach ($file in ($files + $Baseline.Path)) {
+        try {
+            $stream = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete')
+        } catch [IO.FileNotFoundException] { continue }
+        try {
+            if ($stream.Length -ge $offset) { $stream.Position = $offset }
+            $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8)
+            try { [void]$text.Append($reader.ReadToEnd()) } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+        $offset = 0L
+    }
+    $text.ToString()
+}
+
+if ($BackupKeep -lt 1) { throw "BackupKeep must be at least 1." }
+$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$pathParts = foreach ($scope in 'Machine', 'User', 'Process') {
+    foreach ($entry in ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')) {
+        $dir = $entry.Trim().Trim('"')
+        if ($dir -and $seen.Add($dir)) { $dir }
+    }
+}
+$MergedPath = $pathParts -join ';'
+$env:Path = $MergedPath
+
+$missing = @('git', 'node', 'pnpm', 'ffmpeg', 'ffprobe', 'nssm' | Where-Object {
+    -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue)
+})
+if ($missing.Count) { throw "Missing commands on PATH: $($missing -join ', ')." }
+$NodeExe = (Get-Command node -CommandType Application).Source
+$NssmExe = (Get-Command nssm -CommandType Application).Source
+$PnpmExe = (Get-Command pnpm -CommandType Application).Source
+$version = Invoke-Step $NodeExe @('--version')
+if ($version -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw "Node >= 22 required, found $version." }
+if (-not (Test-Path -LiteralPath '.env' -PathType Leaf)) { throw "Missing .env in $RepoDir." }
+if (Invoke-Step git @('status', '--porcelain')) { throw "Server working tree is dirty." }
+
+$service = Get-Service | Where-Object { $_.Name -eq $ServiceName }
+if (-not $Install) {
+    if (-not $service) { throw "Service $ServiceName does not exist. Run with -Install first." }
+    if ((Invoke-Step git @('branch', '--show-current')) -cne $Branch) { throw "Check out $Branch before deploying." }
+    Invoke-Step git @('pull', '--ff-only', 'origin', $Branch)
+}
+
+Invoke-Step $PnpmExe @('install', '--frozen-lockfile')
+Invoke-Step $PnpmExe @('build')
+$MainJs = Join-Path $RepoDir 'dist\main.js'
+if (-not (Test-Path -LiteralPath $MainJs -PathType Leaf)) { throw "Build did not produce $MainJs." }
+$LogDir = Join-Path $RepoDir 'logs'
+$BackupDir = Join-Path $RepoDir 'backups'
+[void][IO.Directory]::CreateDirectory($LogDir)
+[void][IO.Directory]::CreateDirectory($BackupDir)
+
+if ($service) {
+    $service.Refresh()
+    if ($service.Status -ne 'Stopped') {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-Nssm @('stop', $ServiceName)
+        $remaining = [Math]::Max(0, 25000 - $clock.ElapsedMilliseconds)
+        $service.WaitForStatus('Stopped', [TimeSpan]::FromMilliseconds($remaining))
+    }
+}
+
+if (Test-Path -LiteralPath 'data' -PathType Container) {
+    $databases = @(Get-ChildItem -LiteralPath 'data' -Filter '*.db' -File | Where-Object Extension -eq '.db')
+    if ($databases.Count) {
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $staging = (New-Item -ItemType Directory -Path (Join-Path $BackupDir "$stamp.partial")).FullName
+        try {
+            foreach ($db in $databases) {
+                if (Test-Path -LiteralPath ($db.FullName + '-wal') -PathType Leaf) {
+                    # A timed-out shutdown can leave an uncheckpointed WAL.
+                    $checkpoint = "const db = require('better-sqlite3')(process.argv[1], {fileMustExist:true}); try { if (db.pragma('wal_checkpoint(TRUNCATE)')[0].busy) throw Error('WAL checkpoint busy'); } finally { db.close(); }"
+                    Invoke-Step $NodeExe @('-e', $checkpoint, $db.FullName)
+                }
+                Copy-Item -LiteralPath $db.FullName -Destination $staging
+                foreach ($suffix in '-wal', '-shm') {
+                    $sidecar = $db.FullName + $suffix
+                    if (Test-Path -LiteralPath $sidecar) { Copy-Item -LiteralPath $sidecar -Destination $staging }
+                }
+            }
+            Rename-Item -LiteralPath $staging -NewName $stamp
+        } finally {
+            if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+        }
+        Get-ChildItem -LiteralPath $BackupDir -Directory |
+            Where-Object { $_.Name -match '^\d{8}-\d{6}$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip $BackupKeep |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+    }
+}
+
+if ($Install) {
+    $mainArgument = '"' + $MainJs + '"'
+    if (-not $service) {
+        Invoke-Nssm @('install', $ServiceName, $NodeExe, $mainArgument)
+    } else {
+        Invoke-Nssm @('set', $ServiceName, 'Application', $NodeExe)
+        Invoke-Nssm @('set', $ServiceName, 'AppParameters', $mainArgument)
+    }
+    $settings = [ordered]@{
+        AppDirectory = $RepoDir
+        DisplayName = 'Lark Multi-Bot Platform'
+        Description = 'History & English Feishu Learning Bots (Node.js)'
+        Start = 'SERVICE_AUTO_START'
+        AppStopMethodSkip = 0
+        AppStopMethodConsole = 18000
+        AppStopMethodWindow = 0
+        AppStopMethodThreads = 0
+        AppRestartDelay = 5000
+        AppStdout = Join-Path $LogDir 'stdout.log'
+        AppStderr = Join-Path $LogDir 'stderr.log'
+        AppStdoutCreationDisposition = 4
+        AppStderrCreationDisposition = 4
+        AppRotateFiles = 1
+        AppRotateOnline = 1
+        AppRotateBytes = 10485760
+        AppEnvironmentExtra = "PATH=$MergedPath"
+    }
+    foreach ($setting in $settings.GetEnumerator()) {
+        Invoke-Nssm @('set', $ServiceName, $setting.Key, $setting.Value)
+    }
+}
+
+$stdout = Get-LogBaseline 'stdout'
+$stderr = Get-LogBaseline 'stderr'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+try {
+    Invoke-Nssm @('start', $ServiceName)
+    $service = Get-Service -Name ([WildcardPattern]::Escape($ServiceName))
+    do {
+        $service.Refresh()
+        if ($service.Status -eq 'Stopped') { throw "$ServiceName stopped during startup." }
+        $lines = ((Read-StartupLog $stdout) + "`n" + (Read-StartupLog $stderr)) -split "`n"
+        $ready = @($lines -cmatch '"ws client ready"')
+        if (($ready -cmatch '"botId":"history"') -and ($ready -cmatch '"botId":"english"') -and $service.Status -eq 'Running') { break }
+        $remaining = 25000 - $clock.ElapsedMilliseconds
+        if ($remaining -le 0) { throw "Timed out waiting for history and english WebSocket readiness." }
+        Start-Sleep -Milliseconds ([Math]::Min(1000, $remaining))
+    } while ($true)
+} finally {
+    Write-Host "stdout.log (this start):"
+    Write-Host (Read-StartupLog $stdout)
+    Write-Host "stderr.log (this start):"
+    Write-Host (Read-StartupLog $stderr)
+}
+Write-Host 'Deploy succeeded'
