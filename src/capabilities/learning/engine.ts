@@ -4,12 +4,14 @@ import type {
 } from "../../platform/plugin.js";
 import {
   buildCompleteCard, buildEpisodeCard, buildFeedbackCard, buildHelpCard, buildReminderCard, buildSettingsCard, buildStatsCard,
-  LearningCardActionSchema, pushTimeLabel, type LearningCardAction,
+  LearningCardActionSchema, libraryTopicHint, pushTimeLabel, type LearningCardAction,
 } from "./cards.js";
 import { parseLearningCommand, type LevelUpTarget } from "./commands.js";
 import { LearningRepository } from "./repository.js";
 import type { LearningEpisode, LearningTrack } from "./schema.js";
-import type { GeneratedEpisodePayload, LearningStrategy, LevelProgressDecision, ReviewGradeResult } from "./strategy.js";
+import type {
+  GeneratedEpisodePayload, LearningStrategy, LevelProgressDecision, LibraryLearningStrategy, ReviewGradeResult,
+} from "./strategy.js";
 
 interface LearningPluginOptions {
   readonly appId: string;
@@ -29,6 +31,8 @@ const busySubmit = "正在批改中，请勿重复提交";
 const busySkip = "正在批改中，无法跳过";
 const wrongOwner = "请在本人已绑定的单聊中操作。";
 const staleEpisode = "这张卡片已失效，请使用当前剧集的卡片。";
+const libraryNotImported = "历史分集库尚未导入，请联系管理员运行 pnpm history:import。";
+const legacyHistoryTrack = "当前为旧版历史轨道，请发送 /topic <卷名> 切换至新书目。可先发送 /topic 查看可选书目。";
 
 function shanghaiTime(now: number) {
   const parts = shanghaiClock.formatToParts(now);
@@ -70,6 +74,14 @@ function nextLevel(current: string | null): LevelUpTarget | undefined {
   }
 }
 
+function libraryCatalog(topics: LibraryLearningStrategy["topics"]) {
+  return [
+    "当前可选书目",
+    ...topics.map(({ title, episodeCount }) => `《${title}》（${episodeCount} 集）`),
+    libraryTopicHint,
+  ].join("\n");
+}
+
 function levelUpFor(
   track: LearningTrack, episode: LearningEpisode, progress: LevelProgressDecision | undefined,
 ) {
@@ -82,7 +94,7 @@ function levelUpFor(
 }
 
 export function createLearningPlugin(
-  strategy: LearningStrategy, { appId, appSecret, cronPush }: LearningPluginOptions,
+  strategy: LearningStrategy<"generated" | "library">, { appId, appSecret, cronPush }: LearningPluginOptions,
 ): FeishuBotPlugin<LearningCardAction> {
   const [minute, hour] = cronPush.split(/\s+/).map(Number);
   const defaultDailyMinute = Number(hour) * 60 + Number(minute);
@@ -91,6 +103,9 @@ export function createLearningPlugin(
   const transitions = new Map<string, "topic" | "delivery">();
   let dailySweepRunning = false;
   const isEnglish = strategy.botId === "english";
+  const isLibrary = strategy.contentMode === "library";
+  const libraryIsEmpty = isLibrary && strategy.topics.length === 0;
+  const dueCardKeyPrefix = isLibrary ? strategy.dueCardKeyPrefix : undefined;
 
   function busyReason(openId: string) {
     if (gradingByUser.has(openId)) return busyGrading;
@@ -113,9 +128,16 @@ export function createLearningPlugin(
   }
 
   async function createTrack(
-    ctx: PlatformContext, repo: LearningRepository, msg: InboundMessage, previous: LearningTrack | undefined, topic: string,
+    ctx: PlatformContext, repo: LearningRepository, msg: InboundMessage, previous: LearningTrack | undefined, query?: string,
   ) {
     return withDeliveryLock(msg.openId, "topic", async () => {
+      if (strategy.contentMode === "library") {
+        const topic = strategy.resolveTopic(query);
+        if (topic) return repo.createTrack(msg, topic.title, strategy.defaultLevel, topic.episodes, Date.now());
+        await ctx.feishu.sendText(msg.chatId, libraryCatalog(strategy.topics));
+        return;
+      }
+      const topic = query ?? strategy.defaultTopic;
       const level = previous ? previous.level : strategy.defaultLevel;
       const { items } = await ctx.ai.generateStructured(strategy.buildOutlinePrompt(topic, level), strategy.outlineSchema);
       return repo.createTrack(msg, topic, strategy.defaultLevel, items, Date.now());
@@ -130,7 +152,7 @@ export function createLearningPlugin(
     const next = repo.nextEpisode(track.id);
     if (!next) {
       const { completed, cards } = repo.trackProgress(track.id);
-      await ctx.feishu.sendCard(track.chatId, buildCompleteCard(track, completed, cards), uuid("complete", track.id));
+      await ctx.feishu.sendCard(track.chatId, buildCompleteCard(track, completed, cards, isLibrary), uuid("complete", track.id));
       repo.completeTrack(track.id, Date.now(), date, messageId);
       return;
     }
@@ -139,14 +161,31 @@ export function createLearningPlugin(
     if (next.status === "ready") {
       ready = next;
     } else {
-      const dueCards = repo.dueCards(track.openId, Date.now(), strategy.dueCardLimit);
-      const prompt = strategy.buildEpisodePrompt({
-        track, episode: next, ...repo.generationContext(next), dueCards,
-      });
-      const payload = await ctx.ai.generateStructured(prompt, strategy.episodeSchema);
+      const dueCards = repo.dueCards(track.openId, Date.now(), strategy.dueCardLimit, dueCardKeyPrefix);
+      let payload: GeneratedEpisodePayload;
+      let speechText: string;
+      if (strategy.contentMode === "library") {
+        const snapshot = repo.librarySnapshot(next);
+        if (!snapshot) {
+          await ctx.feishu.sendText(track.chatId, legacyHistoryTrack);
+          if (date !== undefined) repo.markReminderSent(track.id, date, Date.now());
+          return;
+        }
+        const delivery = strategy.assembleEpisode({
+          snapshot, dueCards, previousRemediationNote: repo.previousRemediationNote(next),
+        });
+        payload = { ...snapshot, displayTranscript: delivery.displayTranscript, questions: delivery.questions };
+        speechText = delivery.speechText;
+      } else {
+        const prompt = strategy.buildEpisodePrompt({
+          track, episode: next, ...repo.generationContext(next), dueCards,
+        });
+        payload = await ctx.ai.generateStructured(prompt, strategy.episodeSchema);
+        speechText = payload.scriptText;
+      }
       const audio = await ctx.ai.withTempWorkDir(async (workDir) => {
         const { opusPath, durationMs } = await ctx.ai.synthesizeFeishuOpus(
-          payload.scriptText, strategy.getVoiceConfig(track), workDir,
+          speechText, strategy.getVoiceConfig(track), workDir,
         );
         const fileKey = await ctx.feishu.uploadOpus(opusPath, `ep_audio_${next.id}.opus`, durationMs);
         return { fileKey, durationMs };
@@ -165,7 +204,7 @@ export function createLearningPlugin(
   }
 
   async function dailyPush(ctx: PlatformContext) {
-    if (dailySweepRunning) return;
+    if (libraryIsEmpty || dailySweepRunning) return;
     dailySweepRunning = true;
     try {
       const repo = new LearningRepository(ctx.db, ctx.botId);
@@ -315,8 +354,11 @@ export function createLearningPlugin(
 
   function welcome(track: LearningTrack) {
     const commands = track.level === null ? "" : "，或用 /level <L1|L2|L3|L4> 切换档位";
+    const next = isLibrary
+      ? `发送 /now 开始收听。${libraryTopicHint}发送 /stats 查看进度。`
+      : `发送 /now 开始收听，/topic <主题> 换专题，/stats 查看进度${commands}。`;
     return `欢迎使用${strategy.displayName}。当前专题为《${track.topic}》。\n`
-      + `发送 /now 开始收听，/topic <主题> 换专题，/stats 查看进度${commands}。\n`
+      + `${next}\n`
       + "收听后可分条作答，再发 /submit；用 /skip 跳过本集，或用 /ask <问题> 追问。发送 /settings 调整设置，/help 查看全部命令。";
   }
 
@@ -332,11 +374,15 @@ export function createLearningPlugin(
       const repo = new LearningRepository(ctx.db, ctx.botId);
       if (repo.hasProcessedMessage(msg.messageId)) return;
 
-      const command = msg.kind === "text" ? parseLearningCommand(msg.text) : null;
+      const command = msg.kind === "text" ? parseLearningCommand(msg.text, isLibrary) : null;
       let track = repo.activeTrack(msg.openId) ?? repo.latestTrack(msg.openId);
       const busy = busyReason(msg.openId);
       if (track && !owns(track, msg)) {
         if (command?.kind === "start" && !busy) {
+          if (libraryIsEmpty) {
+            await reply(libraryNotImported);
+            return;
+          }
           repo.updateTrackChat(track.id, msg.chatId, Date.now(), msg.messageId);
           await reply(welcome(track));
           return;
@@ -349,12 +395,14 @@ export function createLearningPlugin(
         return;
       }
       if (command?.kind === "help") {
-        await ctx.feishu.sendCard(msg.chatId, buildHelpCard(isEnglish));
+        await ctx.feishu.sendCard(msg.chatId, buildHelpCard(isEnglish, isLibrary));
         return;
       }
       if (command?.kind === "settings" || command?.kind === "time") {
         if (!track) {
-          await reply("请先发送 /start 开启默认专题，或发送 /topic <主题> 开启指定专题。");
+          await reply(isLibrary
+            ? `请先发送 /start 开启目录首卷。${libraryTopicHint}`
+            : "请先发送 /start 开启默认专题，或发送 /topic <主题> 开启指定专题。");
         } else if (command.kind === "settings") {
           await ctx.feishu.sendCard(msg.chatId, settings(track));
         } else {
@@ -368,12 +416,21 @@ export function createLearningPlugin(
         await reply("此课程不支持 /level。");
         return;
       }
+      if (libraryIsEmpty && (!track || command?.kind === "start" || command?.kind === "now" || command?.kind === "topic")) {
+        await reply(libraryNotImported);
+        return;
+      }
+      if (isLibrary && command?.kind === "topic" && command.topic === undefined) {
+        await reply(libraryCatalog(strategy.topics));
+        return;
+      }
       if (!track || command?.kind === "topic") {
         if (busy) {
           await reply(busy);
           return;
         }
-        track = await createTrack(ctx, repo, msg, track, command?.kind === "topic" ? command.topic : strategy.defaultTopic);
+        track = await createTrack(ctx, repo, msg, track, command?.kind === "topic" ? command.topic : undefined);
+        if (!track) return;
         if (command?.kind === "topic") {
           await reply(`已开启专题《${track.topic}》。发送 /now 收听首集。`);
           return;
@@ -388,7 +445,8 @@ export function createLearningPlugin(
         case "now":
           if (blocking) await reply("请先完成复盘，或发送 /skip 跳过本集。");
           else if (busy) await reply(busy);
-          else if (track.status !== "active") await reply("当前专题已结束，请发送 /topic <新主题>。");
+          else if (track.status !== "active") await reply(isLibrary
+            ? `当前专题已结束。${libraryTopicHint}` : "当前专题已结束，请发送 /topic <新主题>。");
           else await withDeliveryLock(track.openId, "delivery", () => pushNext(ctx, repo, track, undefined, msg.messageId));
           return;
         case "skip": {
@@ -402,7 +460,7 @@ export function createLearningPlugin(
           return;
         }
         case "stats":
-          await ctx.feishu.sendCard(track.chatId, buildStatsCard(track, repo.stats(track, Date.now())));
+          await ctx.feishu.sendCard(track.chatId, buildStatsCard(track, repo.stats(track, Date.now(), dueCardKeyPrefix)));
           return;
         case "level":
           if (busy) await reply(busy);
@@ -422,8 +480,9 @@ export function createLearningPlugin(
           if (blocking.status === "pushed") await reply("已收到作答。可以继续补充，答完后提交批改。");
         }
       } else if (msg.kind === "text") {
+        const currentEpisode = blocking ?? repo.lastPushedEpisode(track.id) ?? null;
         const prompt = strategy.buildAskPrompt({
-          track, currentEpisode: blocking ?? repo.lastPushedEpisode(track.id) ?? null,
+          track, currentEpisode, audioScript: currentEpisode?.scriptText ?? null,
           question: command?.kind === "ask" ? command.question : msg.text,
         });
         await reply(await ctx.ai.generateText(prompt));

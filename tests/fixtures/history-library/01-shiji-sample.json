@@ -1,0 +1,43 @@
+{
+  "id": "shiji",
+  "title": "史记",
+  "aliases": ["太史公书", "Records of the Grand Historian"],
+  "episodes": [
+    {
+      "orderIndex": 1,
+      "title": "先入关中",
+      "focus": "刘邦先入关，秦王子婴投降",
+      "audioScript": "《史记·高祖本纪》记载，楚怀王与诸将相约，先入定关中者王之。刘邦率军先到霸上，秦王子婴奉上印玺，请求投降。刘邦接受了投降。",
+      "displayTranscript": "楚怀王约定先定关中者为王。刘邦先到霸上，接受子婴投降。",
+      "summary": "刘邦先入关中并接受子婴投降，楚怀王的约定由此成为各方争论的依据。",
+      "q1": "楚怀王的约定与谁先入关中有什么关系？",
+      "q2": "刘邦到达霸上时，子婴如何应对？",
+      "defaultQ3": "如果没有先入关中的约定，刘邦的主张会少掉什么依据？",
+      "newCards": [
+        {
+          "cardKey": "lib:shiji:guanzhong-pact",
+          "question": "楚怀王与诸将关于关中的约定是什么？",
+          "referenceAnswer": "先入定关中者王之。"
+        }
+      ]
+    },
+    {
+      "orderIndex": 2,
+      "title": "鸿门宴",
+      "focus": "刘邦在鸿门见项羽，借故离席",
+      "audioScript": "《史记·项羽本纪》记载，刘邦到鸿门见项羽。席间项庄舞剑，项伯也拔剑起舞，掩护刘邦。樊哙入帐之后，刘邦借如厕离席，回到霸上。",
+      "displayTranscript": "鸿门赴宴 → 项庄舞剑 → 项伯掩护 → 刘邦离席回到霸上。",
+      "summary": "刘邦赴鸿门见项羽，席间局势紧张，最终借故离席。",
+      "q1": "按顺序复述刘邦从赴宴到离席的经过。",
+      "q2": "项伯如何在席间掩护刘邦？",
+      "defaultQ3": "联系上一集，刘邦先入关后为何还需要赴鸿门见项羽？",
+      "newCards": [
+        {
+          "cardKey": "lib:shiji:hongmen-escape",
+          "question": "刘邦如何离开鸿门宴？",
+          "referenceAnswer": "借如厕离席，随后回到霸上。"
+        }
+      ]
+    }
+  ]
+}

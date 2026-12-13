@@ -50,15 +50,8 @@ export interface LevelProgressDecision {
   readonly enableEaseMode: boolean;
 }
 
-export interface LearningStrategy {
-  readonly botId: string;
-  readonly displayName: string;
+interface GeneratedContent {
   readonly defaultTopic: string;
-  readonly defaultLevel: string | null;       // 历史为 null，英语为 "L1"
-  readonly dueCardLimit: number;
-  readonly hideTranscriptByDefault: boolean;  // 历史 false，英语 true（Card 2.0 collapsible_panel）
-
-  getVoiceConfig(track: LearningTrack): VoiceConfig;
 
   buildOutlinePrompt(topic: string, level: string | null): PromptSpec;
   readonly outlineSchema: z.ZodType<{ readonly items: readonly GeneratedOutlineItem[] }>;
@@ -73,6 +66,29 @@ export interface LearningStrategy {
     previousRemediationNote: string | null;
   }): PromptSpec;
   readonly episodeSchema: z.ZodType<GeneratedEpisodePayload>;
+}
+
+export interface LibraryEpisodeSnapshot extends GeneratedOutlineItem, GeneratedEpisodePayload {}
+
+interface LibraryContent {
+  readonly topics: readonly { title: string; episodeCount: number }[];
+  readonly dueCardKeyPrefix?: string;
+  resolveTopic(query?: string): { title: string; episodes: readonly LibraryEpisodeSnapshot[] } | undefined;
+  assembleEpisode(input: {
+    snapshot: GeneratedEpisodePayload;
+    dueCards: readonly LearningFsrsCard[];
+    previousRemediationNote: string | null;
+  }): { speechText: string; displayTranscript: string; questions: GeneratedEpisodePayload["questions"] };
+}
+
+interface LearningBehavior {
+  readonly botId: string;
+  readonly displayName: string;
+  readonly defaultLevel: string | null;       // 历史为 null，英语为 "L1"
+  readonly dueCardLimit: number;
+  readonly hideTranscriptByDefault: boolean;  // 历史 false，英语 true（Card 2.0 collapsible_panel）
+
+  getVoiceConfig(track: LearningTrack): VoiceConfig;
 
   buildReviewPrompt(input: {
     track: LearningTrack;
@@ -85,6 +101,7 @@ export interface LearningStrategy {
   buildAskPrompt(input: {
     track: LearningTrack;
     currentEpisode: LearningEpisode | null;
+    audioScript: string | null;
     question: string;
   }): PromptSpec;
 
@@ -96,3 +113,8 @@ export interface LearningStrategy {
     lapseRate14d: number | null;              // 旧卡样本不足 3 条时为 null
   }): LevelProgressDecision;
 }
+
+export type GeneratedLearningStrategy = LearningBehavior & GeneratedContent & { readonly contentMode: "generated" };
+export type LibraryLearningStrategy = LearningBehavior & LibraryContent & { readonly contentMode: "library" };
+export type LearningStrategy<Mode extends "generated" | "library" = "generated"> =
+  Mode extends "generated" ? GeneratedLearningStrategy : LibraryLearningStrategy;

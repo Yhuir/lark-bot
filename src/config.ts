@@ -20,6 +20,7 @@ const appSchema = databaseSchema.extend({
   NODE_ENV: z.enum(["production", "development", "test"]).default("production"),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
   CRON_PUSH: dailyCron.default("0 8 * * *"),
+  HISTORY_LIBRARY_PATH: nonBlank.default("./data/history-library"),
   HISTORY_FEISHU_APP_ID: nonBlank,
   HISTORY_FEISHU_APP_SECRET: nonBlank,
   ENGLISH_FEISHU_APP_ID: nonBlank,
@@ -52,6 +53,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = readEnv()) {
     nodeEnv: app.NODE_ENV,
     logLevel: app.LOG_LEVEL,
     cronPush: app.CRON_PUSH,
+    historyLibraryPath: app.HISTORY_LIBRARY_PATH,
     bots: {
       history: {
         appId: app.HISTORY_FEISHU_APP_ID,

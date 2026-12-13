@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, lt, lte } from "drizzle-orm";
+import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, lt, lte, sql } from "drizzle-orm";
 import { hasProcessedEvent, recordProcessedEvent, type AppDb } from "../../platform/db.js";
 import type { InboundMessage } from "../../platform/plugin.js";
 import { createInitialCard, scheduleReview, toFsrsCard, toMemoryState } from "./fsrs.js";
@@ -7,7 +7,7 @@ import {
   type LearningEpisode, type LearningTrack,
 } from "./schema.js";
 import type {
-  GeneratedEpisodePayload, GeneratedOutlineItem, LearningStrategy, ReviewGradeResult,
+  GeneratedEpisodePayload, GeneratedOutlineItem, LearningStrategy, LibraryEpisodeSnapshot, ReviewGradeResult,
 } from "./strategy.js";
 
 type Transaction = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
@@ -69,7 +69,7 @@ export class LearningRepository {
     owner: Pick<InboundMessage, "chatId" | "openId" | "messageId">,
     topic: string,
     defaultLevel: string | null,
-    outline: readonly GeneratedOutlineItem[],
+    episodes: readonly (GeneratedOutlineItem | LibraryEpisodeSnapshot)[],
     now: number,
   ) {
     return this.write(now, owner.messageId, (tx) => {
@@ -89,8 +89,14 @@ export class LearningRepository {
         createdAt: now,
         updatedAt: now,
       }).returning().get();
-      tx.insert(learningEpisodes).values(outline.map((item) => ({
-        ...item, trackId: track.id, botId: this.botId,
+      tx.insert(learningEpisodes).values(episodes.map((episode) => ({
+        trackId: track.id, botId: this.botId, status: "planned" as const,
+        orderIndex: episode.orderIndex, title: episode.title, focusSummary: episode.focusSummary,
+        ...("scriptText" in episode ? {
+          scriptText: episode.scriptText, displayTranscript: episode.displayTranscript, summary: episode.summary,
+          questionsJson: JSON.stringify(episode.questions),
+          newKnowledgeItemsJson: JSON.stringify(episode.newKnowledgeItems),
+        } : {}),
       }))).run();
       return track;
     });
@@ -132,16 +138,33 @@ export class LearningRepository {
       .orderBy(desc(learningEpisodes.orderIndex)).get();
   }
 
+  librarySnapshot(episode: PlannedEpisode): GeneratedEpisodePayload | undefined {
+    // Legacy history outlines have no script. The other snapshot fields were written with the script.
+    if (episode.scriptText === null) return undefined;
+    return {
+      title: episode.title, scriptText: episode.scriptText,
+      displayTranscript: episode.displayTranscript as string, summary: episode.summary as string,
+      questions: JSON.parse(episode.questionsJson as string) as GeneratedEpisodePayload["questions"],
+      newKnowledgeItems: JSON.parse(episode.newKnowledgeItemsJson as string) as GeneratedEpisodePayload["newKnowledgeItems"],
+    };
+  }
+
+  previousRemediationNote(episode: PlannedEpisode) {
+    const lastReview = this.db.select({
+      needsRemediation: learningEpisodes.needsRemediation, note: learningEpisodes.remediationNote,
+    }).from(learningEpisodes).where(and(
+      this.trackEpisodes(episode.trackId), lt(learningEpisodes.orderIndex, episode.orderIndex),
+      eq(learningEpisodes.status, "completed"),
+    )).orderBy(desc(learningEpisodes.orderIndex)).get();
+    return lastReview?.needsRemediation && lastReview.note?.trim() ? lastReview.note : null;
+  }
+
   generationContext(episode: PlannedEpisode) {
     const earlier = and(this.trackEpisodes(episode.trackId), lt(learningEpisodes.orderIndex, episode.orderIndex));
     const previous = this.db.select({ focus: learningEpisodes.focusSummary }).from(learningEpisodes)
       .where(earlier).orderBy(desc(learningEpisodes.orderIndex)).get();
     const summaries = this.db.select({ summary: learningEpisodes.summary }).from(learningEpisodes)
       .where(and(earlier, isNotNull(learningEpisodes.summary))).orderBy(desc(learningEpisodes.orderIndex)).limit(2).all();
-    const lastReview = this.db.select({
-      needsRemediation: learningEpisodes.needsRemediation, note: learningEpisodes.remediationNote,
-    }).from(learningEpisodes).where(and(earlier, eq(learningEpisodes.status, "completed")))
-      .orderBy(desc(learningEpisodes.orderIndex)).get();
     const later = this.db.select({ id: learningEpisodes.id }).from(learningEpisodes)
       .where(and(this.trackEpisodes(episode.trackId), gt(learningEpisodes.orderIndex, episode.orderIndex))).get();
 
@@ -149,13 +172,18 @@ export class LearningRepository {
       isLastEpisodeInTrack: later === undefined,
       previousOutlineFocus: previous?.focus ?? null,
       recentSummaries: summaries.map(({ summary }) => summary as string),
-      previousRemediationNote: lastReview?.needsRemediation && lastReview.note?.trim() ? lastReview.note : null,
+      previousRemediationNote: this.previousRemediationNote(episode),
     };
   }
 
-  dueCards(openId: string, now: number, limit: number) {
+  private dueCardFilter(openId: string, now: number, prefix?: string) {
+    return and(this.userCards(openId), lte(learningFsrsCards.dueAt, now),
+      prefix === undefined ? undefined : sql`substr(${learningFsrsCards.cardKey}, 1, length(${prefix})) = ${prefix}`);
+  }
+
+  dueCards(openId: string, now: number, limit: number, prefix?: string) {
     return this.db.select().from(learningFsrsCards)
-      .where(and(this.userCards(openId), lte(learningFsrsCards.dueAt, now)))
+      .where(this.dueCardFilter(openId, now, prefix))
       .orderBy(asc(learningFsrsCards.dueAt), asc(learningFsrsCards.id)).limit(limit).all();
   }
 
@@ -384,9 +412,9 @@ export class LearningRepository {
     return { total, completed, cards };
   }
 
-  stats(track: LearningTrack, now: number) {
+  stats(track: LearningTrack, now: number, prefix?: string) {
     const { due } = this.db.select({ due: count() }).from(learningFsrsCards)
-      .where(and(this.userCards(track.openId), lte(learningFsrsCards.dueAt, now))).get()!;
+      .where(this.dueCardFilter(track.openId, now, prefix)).get()!;
     const scores = this.recentScores(track, this.db);
     return {
       ...this.trackProgress(track.id), due,

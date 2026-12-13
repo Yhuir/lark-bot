@@ -6,7 +6,7 @@ type LearningCommand =
   | { kind: "settings" }
   | { kind: "time"; action: "show" }
   | { kind: "time"; action: "set"; minute: number }
-  | { kind: "topic"; topic: string }
+  | { kind: "topic"; topic?: string }
   | { kind: "ask"; question: string }
   | { kind: "level"; level: LearningLevel }
   | { kind: "invalid"; reason: string };
@@ -21,7 +21,7 @@ const menuCommands = new Map([
   ["使用帮助", "/help"],
 ]);
 
-export function parseLearningCommand(text: string): LearningCommand | null {
+export function parseLearningCommand(text: string, allowTopicListing = false): LearningCommand | null {
   const message = text.trim();
   const input = menuCommands.get(message) ?? message;
   if (!input.startsWith("/")) return null;
@@ -31,7 +31,9 @@ export function parseLearningCommand(text: string): LearningCommand | null {
 
   switch (command) {
     case "topic":
-      return argument ? { kind: "topic", topic: argument } : { kind: "invalid", reason: "请发送 /topic <你想学的主题>，例如：/topic 宋朝经济。" };
+      if (argument) return { kind: "topic", topic: argument };
+      if (allowTopicListing) return { kind: "topic" };
+      return { kind: "invalid", reason: "请发送 /topic <你想学的主题>，例如：/topic 宋朝经济。" };
     case "ask":
       return argument ? { kind: "ask", question: argument } : { kind: "invalid", reason: "请发送 /ask <问题>。" };
     case "level":

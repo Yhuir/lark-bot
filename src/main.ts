@@ -1,5 +1,8 @@
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { createEnglishBotPlugin } from "./bots/english/index.js";
 import { createHistoryBotPlugin } from "./bots/history/index.js";
+import { loadHistoryLibraryFromEntries } from "./bots/history/library.js";
 import { loadConfig } from "./config.js";
 import { createAiClient } from "./platform/ai/llm.js";
 import { openDb, runMigrations } from "./platform/db.js";
@@ -8,6 +11,17 @@ import { PlatformRuntime } from "./platform/runtime.js";
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel);
+const libraryPath = config.historyLibraryPath;
+const libraryFiles = statSync(libraryPath, { throwIfNoEntry: false }) === undefined ? []
+  : readdirSync(libraryPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .map(({ name }) => name).sort();
+if (libraryFiles.length === 0) {
+  logger.warn({ path: libraryPath }, "历史分集库尚未导入，请运行 pnpm history:import。");
+}
+const library = loadHistoryLibraryFromEntries(libraryFiles.map((fileName) => ({
+  fileName, rawText: readFileSync(join(libraryPath, fileName), "utf8"),
+})));
 const db = openDb(config.dbPath);
 let runtimeOwnsDb = false;
 
@@ -15,7 +29,7 @@ try {
   runMigrations(db);
   const ai = createAiClient({ llm: config.llm, omni: config.omni, volcTts: config.volcTts });
   const runtime = new PlatformRuntime({ db, ai, logger });
-  runtime.register(createHistoryBotPlugin({ ...config.bots.history, cronPush: config.cronPush }));
+  runtime.register(createHistoryBotPlugin({ ...config.bots.history, cronPush: config.cronPush, library }));
   runtime.register(createEnglishBotPlugin({ ...config.bots.english, cronPush: config.cronPush }));
 
   let stopping = false;

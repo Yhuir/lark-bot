@@ -5,6 +5,7 @@ import { englishEpisodeSchema, englishOutlineSchema, getEnglishReviewSchema } fr
 
 export function createEnglishStrategy(voiceType: string): LearningStrategy {
   return {
+    contentMode: "generated",
     botId: "english",
     displayName: "英语陪练",
     defaultTopic: "日常生活恢复",

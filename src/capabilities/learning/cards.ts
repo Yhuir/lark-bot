@@ -96,10 +96,12 @@ export function buildFeedbackCard(
   ]);
 }
 
-export function buildCompleteCard(track: Pick<LearningTrack, "topic">, completed: number, cards: number) {
+export const libraryTopicHint = "发送 /topic 查看可选书目，或发送 /topic <卷名> 选卷。";
+
+export function buildCompleteCard(track: Pick<LearningTrack, "topic">, completed: number, cards: number, isLibrary: boolean) {
   return card("🎉 专题完结", [
     paragraph(`《${track.topic}》已完结，完成复盘 ${completed} 集，收录 ${cards} 张记忆卡片。`),
-    paragraph("发送 /topic <新主题> 开启下一段学习。"),
+    paragraph(isLibrary ? libraryTopicHint : "发送 /topic <新主题> 开启下一段学习。"),
   ]);
 }
 
@@ -115,11 +117,11 @@ export function buildStatsCard(
   ]);
 }
 
-export function buildHelpCard(isEnglish: boolean) {
+export function buildHelpCard(isEnglish: boolean, isLibrary: boolean) {
   return card("学习命令说明", [
     paragraph([
-      "/start  开启默认专题或绑定当前会话",
-      "/topic <主题>  开启指定专题",
+      isLibrary ? "/start  开启目录首卷或绑定当前会话" : "/start  开启默认专题或绑定当前会话",
+      isLibrary ? "/topic  查看可选书目；/topic <卷名> 选卷" : "/topic <主题>  开启指定专题",
       "/now  收听下一集",
       "/skip  跳过本集并继续",
       "/submit  提交批改或重发最近反馈",

@@ -5,12 +5,15 @@ import { test, type TestContext } from "node:test";
 import { asc, eq } from "drizzle-orm";
 import pino from "pino";
 import { z } from "zod";
+import { createHistoryBotPlugin } from "../../src/bots/history/index.js";
+import { loadHistoryLibraryFromEntries, type HistoryLibrary } from "../../src/bots/history/library.js";
+import { historyReviewSchema } from "../../src/bots/history/schemas.js";
 import { createLearningPlugin } from "../../src/capabilities/learning/engine.js";
 import type { LearningCardAction } from "../../src/capabilities/learning/cards.js";
 import {
   learningEpisodes, learningFsrsCards, learningSubmissions, learningTracks, type LearningEpisode,
 } from "../../src/capabilities/learning/schema.js";
-import type { LearningStrategy, ReviewGradeResult } from "../../src/capabilities/learning/strategy.js";
+import type { GeneratedLearningStrategy, LearningStrategy, ReviewGradeResult } from "../../src/capabilities/learning/strategy.js";
 import { withTempWorkDir } from "../../src/platform/ai/audio.js";
 import type { AiClient, PromptSpec } from "../../src/platform/ai/types.js";
 import { hasProcessedEvent, openDb, runMigrations, type AppDb } from "../../src/platform/db.js";
@@ -54,13 +57,15 @@ function waitPoint() {
   return { promise, resolve };
 }
 
-type EpisodeInput = Parameters<LearningStrategy["buildEpisodePrompt"]>[0];
+type EpisodeInput = Parameters<GeneratedLearningStrategy["buildEpisodePrompt"]>[0];
 type ReviewInput = Parameters<LearningStrategy["buildReviewPrompt"]>[0];
 type AskInput = Parameters<LearningStrategy["buildAskPrompt"]>[0];
 type LevelInput = Parameters<NonNullable<LearningStrategy["evaluateLevelProgress"]>>[0];
 type CardSend = { chatId: string; card: Record<string, unknown>; uuid: string | undefined };
 
-function harness(t: TestContext, options: { english?: boolean; episodes?: number; db?: AppDb; cron?: string } = {}) {
+function harness(t: TestContext, options: {
+  english?: boolean; episodes?: number; db?: AppDb; cron?: string; historyLibrary?: HistoryLibrary;
+} = {}) {
   const db = options.db ?? openDb(":memory:");
   if (!options.db) {
     runMigrations(db);
@@ -72,6 +77,7 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
     generation: [] as EpisodeInput[], reviews: [] as ReviewInput[], asks: [] as AskInput[],
     levels: [] as LevelInput[],
     structured: [] as PromptSpec[], listening: [] as string[][], workDirs: [] as string[],
+    askPrompts: [] as PromptSpec[], audioPrompts: [] as PromptSpec[], spokenTexts: [] as string[],
     uploads: [] as { fileKey: string; durationMs: number }[], voices: [] as number[], downloads: [] as string[],
     texts: [] as { chatId: string; text: string }[],
     attempts: [] as CardSend[], sent: [] as CardSend[], failures: [] as { name: string; err: unknown; chatId?: string }[],
@@ -87,7 +93,8 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
       { key: `episode-${episodeId}`, prompt: "新记忆", reference: "参考" },
     ],
   };
-  const strategy: LearningStrategy = {
+  const strategy: GeneratedLearningStrategy = {
+    contentMode: "generated",
     botId, displayName: options.english ? "英语测试" : "历史测试", defaultTopic: "默认专题",
     defaultLevel: options.english ? "L1" : null, dueCardLimit: options.english ? 2 : 1,
     hideTranscriptByDefault: options.english ?? false,
@@ -158,18 +165,24 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
           response = controls.grade(false);
           break;
         default:
-          throw new Error(`Unexpected prompt ${prompt.system}`);
+          assert.equal(schema, historyReviewSchema, `Unexpected prompt ${prompt.system}`);
+          response = controls.grade(false);
       }
       return schema.parse(response);
     },
-    async generateText(prompt) { return `答：${prompt.user}`; },
+    async generateText(prompt) {
+      traces.askPrompts.push(prompt);
+      return `答：${prompt.user}`;
+    },
     async evaluateAudio(prompt, parts, schema) {
+      traces.audioPrompts.push(prompt);
       traces.listening.push(await Promise.all(parts.map(async (part) =>
         part.kind === "text" ? part.text : await readFile(part.wavPath, "utf8"))));
       await controls.beforeAI(prompt);
       return schema.parse(controls.grade(true));
     },
     async synthesizeFeishuOpus(text, voice, workDir) {
+      traces.spokenTexts.push(text);
       traces.voices.push(voice.speedRatio);
       const opusPath = join(workDir, "episode.opus");
       await writeFile(opusPath, text);
@@ -195,7 +208,7 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
     },
     async patchCard() { throw new Error("Unexpected patch"); },
     async uploadOpus(opusPath, fileName, durationMs) {
-      assert.match(await readFile(opusPath, "utf8"), /朗读 /);
+      assert.ok(traces.spokenTexts.includes(await readFile(opusPath, "utf8")));
       const fileKey = `file-${traces.uploads.length + 1}-${fileName}`;
       traces.uploads.push({ fileKey, durationMs });
       return fileKey;
@@ -221,7 +234,10 @@ function harness(t: TestContext, options: { english?: boolean; episodes?: number
       return work;
     },
   };
-  const plugin = createLearningPlugin(strategy, { appId: "test-app", appSecret: "test-secret", cronPush: options.cron ?? "0 8 * * *" });
+  const credentials = { appId: "test-app", appSecret: "test-secret", cronPush: options.cron ?? "0 8 * * *" };
+  const plugin = options.historyLibrary
+    ? createHistoryBotPlugin({ ...credentials, voiceType: "history-voice", library: options.historyLibrary })
+    : createLearningPlugin(strategy, credentials);
   let sequence = 0;
   const textMsg = (text: string, from = owner, receivedAt = new Date()): InboundMessage => {
     const messageId = `msg-${++sequence}`;
@@ -259,6 +275,169 @@ function seedCard(h: Harness, cardKey: string, extra: Partial<typeof learningFsr
     cardKey, prompt: "旧提问", reference: "旧参考", dueAt: Date.now() - day, ...extra,
   }).returning().get();
 }
+
+const historyFileName = "01-shiji-sample.json";
+const historyRawText = await readFile(new URL(`../fixtures/history-library/${historyFileName}`, import.meta.url), "utf8");
+const readHistoryFixture = () => loadHistoryLibraryFromEntries([{ fileName: historyFileName, rawText: historyRawText }]);
+
+function seedLegacyHistoryTrack(h: Harness) {
+  const track = h.db.insert(learningTracks).values({
+    ...owner, botId: "history", topic: "安史之乱", createdAt: morning, updatedAt: morning,
+  }).returning().get();
+  h.db.insert(learningEpisodes).values({
+    botId: track.botId, trackId: track.id, orderIndex: 1, title: "旧大纲", focusSummary: "旧焦点",
+  }).run();
+  return track;
+}
+
+test("history snapshots a volume, serves its original script and reviews only eligible library cards", async (t) => {
+  clock(t);
+  const library = readHistoryFixture();
+  const h = harness(t, { historyLibrary: library });
+  const [first, second] = structuredClone(library.topics[0]!.episodes);
+  assert.ok(first && second);
+  await h.message("/help");
+  assert.match(JSON.stringify(h.lastCard().card), /\/topic  查看可选书目.*\/topic <卷名>/);
+  for (const command of ["/topic", "/topic 未知卷", "切换专题"]) {
+    await h.message(command);
+    assert.match(h.lastText()!, /当前可选书目\n《史记》（2 集）\n发送 \/topic/);
+  }
+  assert.deepEqual(h.tracks(), []);
+  assert.equal(h.traces.structured.length, 0);
+
+  await h.message("/topic  Records OF the Grand Historian ");
+  assert.equal(h.tracks()[0]!.topic, "史记");
+  assert.match(h.lastText()!, /已开启专题《史记》/);
+  assert.deepEqual(h.episodes().map((episode) => ({
+    status: episode.status, title: episode.title, focus: episode.focusSummary, script: episode.scriptText,
+    transcript: episode.displayTranscript, summary: episode.summary, questions: JSON.parse(episode.questionsJson!),
+    cards: JSON.parse(episode.newKnowledgeItemsJson!),
+  })), [first, second].map((episode) => ({
+    status: "planned", title: episode.title, focus: episode.focus, script: episode.audioScript,
+    transcript: episode.displayTranscript, summary: episode.summary, questions: [episode.q1, episode.q2, episode.defaultQ3],
+    cards: episode.newCards.map(({ cardKey, question, referenceAnswer }) => ({
+      key: cardKey, prompt: question, reference: referenceAnswer,
+    })),
+  })));
+  library.topics[0]!.episodes[1]!.audioScript = "本地文件后来修订的文稿";
+  const legacy = seedCard(h, "anshi-rebellion", { prompt: "安史之乱旧题", dueAt: morning - 2 * day });
+
+  await h.message("/now");
+  assert.equal(h.traces.structured.length, 0);
+  assert.deepEqual(h.traces.spokenTexts, [first.audioScript]);
+  assert.equal(h.episodes()[0]!.dueCardIdsJson, "[]");
+  assert.deepEqual(JSON.parse(h.episodes()[0]!.questionsJson!), [first.q1, first.q2, first.defaultQ3]);
+  assert.doesNotMatch(JSON.stringify(h.lastCard().card), /安史之乱旧题/);
+
+  const remediationNote = "补上楚怀王与诸将的约定";
+  h.controls.grade = () => ({ ...gradeFixture, needsRemediation: true, remediationNote });
+  await h.message("第一条文字");
+  await h.receive(h.audioMsg("语音复盘"));
+  await h.message("第二条文字");
+  assert.equal((await h.action({ action: "submit_review", episodeId: h.episodes()[0]!.id })).toast?.type, "success");
+  await h.drain();
+  assert.deepEqual(h.traces.listening, [["第一条文字", "WAV 语音复盘", "第二条文字"]]);
+  assert.match(h.traces.audioPrompts[0]!.user, /含 1 条语音.*结合听到的内容和文字作答/);
+  assert.ok(h.traces.audioPrompts[0]!.user.includes(first.audioScript));
+  assert.equal(h.episodes()[0]!.status, "completed");
+  assert.equal(h.episodes()[0]!.remediationNote, remediationNote);
+  const dueCard = h.fsrs()[1]!;
+  assert.equal(dueCard.cardKey, first.newCards[0]!.cardKey);
+
+  h.controls.beforeCard = () => { throw new Error("Feishu unavailable"); };
+  await assert.rejects(h.message("/now"), /Feishu unavailable/);
+  const ready = h.episodes()[1]!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.scriptText, second.audioScript);
+  assert.equal(ready.displayTranscript, `> 上集补漏：${remediationNote}\n\n${second.displayTranscript}`);
+  assert.deepEqual(JSON.parse(ready.questionsJson!), [second.q1, second.q2, dueCard.prompt]);
+  assert.equal(ready.dueCardIdsJson, JSON.stringify([dueCard.id]));
+  assert.equal(h.traces.structured.length, 0);
+  assert.deepEqual(h.traces.spokenTexts, [
+    first.audioScript, `上集小复盘：${remediationNote}。好了，咱们接着往下讲。\n\n${second.audioScript}`,
+  ]);
+
+  h.controls.beforeCard = () => {};
+  await h.message("/now");
+  const pushed = h.episodes()[1]!;
+  assert.equal(pushed.status, "pushed");
+  assert.equal(pushed.audioFileKey, ready.audioFileKey);
+  assert.equal(h.traces.uploads.length, 2);
+  assert.ok(JSON.stringify(h.lastCard().card).includes(dueCard.prompt));
+  await h.message("/ask 刘邦如何离席？");
+  const ask = h.traces.askPrompts.at(-1)!;
+  assert.match(ask.system, /优先根据本集原稿.*明确说明原稿未涵盖/);
+  assert.ok(ask.user.includes(`本集原稿：\n${second.audioScript}`));
+  assert.ok(!ask.user.includes(remediationNote));
+  assert.equal(h.traces.structured.length, 0);
+
+  h.controls.grade = () => ({ ...gradeFixture, reviewedCardRatings: [{ cardId: dueCard.id, rating: 4 }] });
+  await textReview(h);
+  assert.match(h.traces.structured[0]!.user, /第 3 问为独立的到期复习题/);
+  assert.ok(h.traces.structured[0]!.user.includes(dueCard.reference));
+  assert.equal(h.traces.structured.length, 1);
+  assert.deepEqual(h.fsrs()[0], legacy);
+  assert.equal(h.fsrs()[1]!.reps, dueCard.reps + 1);
+  await h.message("/now");
+  assert.equal(h.tracks()[0]!.status, "completed");
+  assert.match(JSON.stringify(h.lastCard().card), /专题完结.*完成复盘 2 集.*\/topic <卷名>/);
+});
+
+test("an empty history library skips daily work and explains setup while English can still deliver", async (t) => {
+  clock(t);
+  const h = harness(t, { historyLibrary: { topics: [] } });
+  await h.message("/start", secondUser);
+  assert.match(h.lastText()!, /尚未导入.*pnpm history:import/);
+  assert.deepEqual(h.tracks(), []);
+  seedLegacyHistoryTrack(h);
+  await h.ready();
+  await h.daily();
+  assert.equal(h.traces.texts.length, 1);
+  assert.deepEqual(h.traces.failures, []);
+  for (const command of ["/start", "/now", "/topic", "/topic 史记"]) {
+    await h.message(command);
+    assert.match(h.lastText()!, /尚未导入.*pnpm history:import/);
+  }
+  assert.equal(h.episodes()[0]!.status, "planned");
+  assert.deepEqual(h.traces.structured, []);
+  assert.deepEqual(h.traces.uploads, []);
+  const english = harness(t, { english: true, db: h.db });
+  await english.message("/now");
+  assert.equal(english.episodes()[0]!.status, "pushed");
+  assert.equal(english.traces.structured.length, 2);
+});
+
+test("legacy history outlines require a catalog switch and library snapshots roll back together", async (t) => {
+  clock(t);
+  const h = harness(t, { historyLibrary: readHistoryFixture() });
+  const oldTrack = seedLegacyHistoryTrack(h);
+  const oldEpisode = h.episodes()[0]!;
+  await h.message("/now");
+  assert.match(h.lastText()!, /旧版历史轨道.*\/topic <卷名>.*切换至新书目/);
+  await h.ready();
+  const notices = h.traces.texts.length;
+  assert.equal(notices, 2);
+  await h.daily();
+  assert.equal(h.traces.texts.length, notices);
+  assert.deepEqual(h.episodes(), [oldEpisode]);
+  assert.deepEqual(h.traces.structured, []);
+  assert.deepEqual(h.traces.uploads, []);
+
+  h.db.$client.exec(`
+    CREATE TRIGGER reject_snapshot BEFORE INSERT ON learning_episodes
+    WHEN NEW.order_index = 2 BEGIN SELECT RAISE(ABORT, 'snapshot insert failed'); END;
+  `);
+  const selectTopic = h.textMsg("/topic 史记");
+  await assert.rejects(h.receive(selectTopic), /snapshot insert failed/);
+  assert.deepEqual(h.episodes(), [oldEpisode]);
+  assert.deepEqual(h.tracks().map(({ id, status }) => [id, status]), [[oldTrack.id, "active"]]);
+  assert.equal(hasProcessedEvent(h.db, h.botId, selectTopic.messageId), false);
+  h.db.$client.exec("DROP TRIGGER reject_snapshot");
+  await h.receive(selectTopic);
+  assert.deepEqual(h.tracks().map(({ topic, status }) => [topic, status]), [["安史之乱", "archived"], ["史记", "active"]]);
+  assert.deepEqual(h.episodes().map(({ status }) => status), ["planned", "planned", "planned"]);
+  assert.deepEqual(h.traces.structured, []);
+});
 
 function savedFeedback(episode: LearningEpisode): ReviewGradeResult {
   assert.ok(episode.feedbackJson);
