@@ -15,6 +15,7 @@
     "test": "node --import tsx --test 'tests/**/*.test.ts'",
     "build": "tsc -p tsconfig.build.json",
     "smoke": "tsx scripts/smoke.ts",
+    "history:import": "tsx scripts/import-history.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "db:studio": "drizzle-kit studio",
