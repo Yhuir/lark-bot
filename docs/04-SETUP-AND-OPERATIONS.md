@@ -1,7 +1,7 @@
 # 环境配置、飞书应用搭建与运维指南
 
 > **文档版本**：v1.2
-> **状态**：M0 实施前基线。脚本随里程碑提供，真机验收见 [M6](../PLAN.md#m6--装配与真机验收)。
+> **状态** · 双 Bot 运行配置、历史离线导入与 Windows 部署。真机验收流程见 [M6](../PLAN.md#m6--装配与真机验收)。
 
 ---
 
@@ -61,11 +61,11 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 | 设置与帮助 | 学习设置 | `/settings` |
 | 设置与帮助 | 使用帮助 | `/help` |
 
-点击「切换专题」会收到输入示例，再发送 `/topic <主题>` 即可。历史 Bot 的设置卡仅显示推送时间，英语 Bot 另显示 L1–L4。保存菜单后按下一节发布新版本，发布生效后在对应机器人的单聊里检查。
+点击「切换专题」后，历史 Bot 显示卷目及集数，发送 `/topic <卷名>` 选卷。英语 Bot 显示输入示例，发送 `/topic <主题>` 创建专题。历史 Bot 的设置卡显示推送时间，英语 Bot 另显示 L1–L4。保存菜单后按下一节发布新版本，发布生效后在对应机器人的单聊里检查。
 
 ### 2.5 版本管理与发布
 1. 创建版本（如 `1.0.0`），设置可用范围为自己（或目标测试范围）。
-2. 提交发布并审批通过后，即可在飞书搜索框找到两个机器人发起单聊，发送 `/start` 自动完成 `chat_id` 绑定。
+2. 提交发布并审批通过后，在飞书搜索框找到两个机器人发起单聊。发送 `/start` 自动完成 `chat_id` 绑定。历史 Bot 需要有卷目可选，空库时会回复导入提示。
 
 ---
 
@@ -73,7 +73,7 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 
 | 服务 | 用途 | 申请与关键配置提示 |
 |---|---|---|
-| **DeepSeek 开放平台** | 历史/英语大纲、每日剧本、纯文本批改与自由追问 | 获取 `API Key`；Base URL 为 `https://api.deepseek.com`；默认 `deepseek-flash`，可按账号模型列表改用 `deepseek-v4-pro` 等兼容模型。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
+| **DeepSeek 开放平台** | 英语大纲、每日剧本、文字批改和问答。历史离线导入提取要点、三问和知识卡，运行时负责文字批改和基于原稿的问答。 | 获取 `API Key`。Base URL 为 `https://api.deepseek.com`，默认 `deepseek-flash`。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
 | **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘） | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；使用支持多段音频的 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。 |
 | **火山引擎豆包语音合成 2.0** | 中文说书与英文自然音色合成（V3 HTTP Chunked） | 在新版豆包语音控制台开通语音合成 2.0，从 API Key 管理获取密钥，从音色库选择与 `seed-tts-2.0` 资源匹配的中英文音色。 [火山引擎接口参考](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) |
 
@@ -81,7 +81,7 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 
 ## 4. 环境变量契约模板（`.env.example`）
 
-M1 按以下模板建立 `.env.example`。启动时由 `src/config.ts` 校验，缺必填项时给出字段错误。
+将 `.env.example` 复制为 `.env` 后填写凭证。应用从仓库根目录读取 `.env`，同名进程环境变量优先。启动时由 `src/config.ts` 校验配置。
 
 ```env
 # === 基础运行配置 ===
@@ -93,6 +93,7 @@ DATABASE_PATH=./data/lark-bot.db
 CRON_PUSH=0 8 * * *
 
 # === 飞书 Bot #1：历史随身听 ===
+HISTORY_LIBRARY_PATH=./data/history-library
 HISTORY_FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
 HISTORY_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
@@ -118,6 +119,8 @@ ENGLISH_TTS_VOICE=en_female_dacey_uranus_bigtts
 ```
 
 > CRON_PUSH 提供默认上海时间。进程就绪后及运行期每分钟逐人巡检；每位用户可发 `/time 07:30` 修改时间，发 `/time off` 暂停，或打开 `/settings` 点选。请将含密钥的真实 `.env` 保留在本机，按 `.gitignore` 排除。
+
+`HISTORY_LIBRARY_PATH` 接受绝对路径或相对仓库根目录的路径，默认 `./data/history-library`。启动时读取顶层的小写 `.json` 文件，空库只记录 WARN。已存在的文件若校验失败，修复日志所指的卷目和字段后再启动。
 
 ---
 
@@ -150,6 +153,33 @@ pnpm db:studio
 
 ### 5.2 使用 Drizzle Studio 查看与微调数据
 无需开发任何 Web 管理界面，在本地运行 `pnpm db:studio`（底层调用 `drizzle-kit studio`），即可在浏览器中直接浏览与编辑 `learning_tracks`、`learning_episodes`、`learning_submissions`、`learning_fsrs_cards` 等全部表记录。
+
+### 5.3 历史分集库离线导入与 Windows 同步
+
+1. 在仓库根目录的 `data/history-source/` 放入有权使用的定稿原稿。`--input` 可指定单个 EPUB、TXT 或 Markdown 文件，也可指定由 TXT/Markdown 章节组成的目录。商业书稿、生成的分集 JSON 和临时归档均禁止提交或推送到 Git。默认 `data/` 已被忽略，自定义路径也需留在 Git 跟踪范围外。
+2. 先预览章节、分集、字数和预估时长。`--dry-run` 在本机执行，无需模型密钥，也不写文件。默认优先在章节内按段落或句末切分，目标 1600 字，单集上限 2000 字，时长按每分钟 230 字估算。
+
+   ```bash
+   pnpm history:import --input data/history-source/volume-01.epub --id volume-01 --title '卷一' --dry-run
+   ```
+
+3. 确认分集后移除 `--dry-run` 正式导入。正式导入会将各集原稿提交给配置的 DeepSeek 接口提取学习资料，生成文件保留清洗后的原稿正文。默认产物是 `data/history-library/volume-01.json`，也可通过 `HISTORY_LIBRARY_PATH` 或 `--out` 改变输出位置。运行 `pnpm history:import --help` 查看别名、集数限制和字数参数。
+
+   ```bash
+   pnpm history:import --input data/history-source/volume-01.epub --id volume-01 --title '卷一'
+   ```
+
+4. 按 §6.3 配好 SSH 和 Windows 服务。若服务器仍使用旧版部署脚本，先用 `pnpm deploy:win` 部署包含 `-HistoryLibraryArchive` 的已提交版本。此时即可验证双 Bot 就绪，未放书时历史以上述空库模式运行。准备好完整书库后再执行同步。Windows 端同步需要 PATH 上的 `tar`。
+
+   ```bash
+   pnpm deploy:win --sync-history-library
+   # 自定义本地来源时使用 --history-library-dir
+   pnpm deploy:win --sync-history-library --history-library-dir '/本地私有目录/history-library'
+   ```
+
+   源目录依次取显式参数、进程环境变量、仓库根目录 `.env`、默认值 `./data/history-library`。代码照常走 Git bundle，书库使用单独的 SCP 归档。Windows 目标以远端仓库 `.env` 中的 `HISTORY_LIBRARY_PATH` 为准，未配置时用 `data\history-library`。有绝对路径时确保部署账户可写、服务账户可读，服务进程环境中避免配置不同的同名路径。
+
+   同步按完整目录替换目标顶层的 `.json` 文件，保留其他文件和子目录。启动前终端应显示 `检测到 N 份历史分集库文件`，随后由 Node 严格校验书库并启动。双 Bot 就绪后，在历史单聊发 `/topic` 核对卷目。已建轨保存的是旧快照，重新选卷才会用更新后的分集。只部署代码时直接运行 `pnpm deploy:win`。
 
 ---
 
@@ -214,6 +244,7 @@ DEPLOY_BRANCH='main'
 | `pnpm deploy:win -- --install` | 从 bundle 快进同步目标分支，再注册或更新服务。 |
 | `pnpm deploy:win` | 确认服务存在、工作区干净且处于目标分支，从 bundle 快进同步后部署。 |
 | `pnpm deploy:win -- --push` | 先确认本地工作区干净且处于目标分支，推送成功后再触发服务器日常更新。 |
+| `pnpm deploy:win --sync-history-library` | 在常规代码部署中通过独立 SCP 传输私有分集库，停服并备份后替换 Windows 库。详见 §5.3。 |
 
 每次只运行一次部署。脚本先安装锁定依赖、构建并检查 `dist\main.js`，成功后才请求停服。NSSM 给 Node 18 秒处理控制台停止信号。服务停止后，脚本将 `data\*.db` 与残留的 WAL、SHM 文件备份到 `backups\yyyyMMdd-HHmmss\`，默认按修改时间保留最近 7 份。在 Windows 本机运行脚本时可用 `-BackupKeep` 指定保留份数。使用自定义数据库目录时另按 6.2 节备份。
 

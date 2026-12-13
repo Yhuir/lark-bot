@@ -4,7 +4,7 @@
 
 ## 1. 装配与运行边界
 
-`src/main.ts` 读取配置，打开数据库并运行迁移，装配平台服务，注册历史与英语插件并启动各自的 `WSClient`。飞书应用独立持有凭证和聊天资源，学习记录按 `(bot_id, open_id)` 隔离。每位用户的当前轨道保存推送会话与个人设置。
+`src/main.ts` 通过配置读取 `HISTORY_LIBRARY_PATH`，按文件名排序读取目录顶层的 `.json` 文件。`loadHistoryLibraryFromEntries` 纯函数校验文件内容，`main.ts` 将结果注入历史插件，再装配数据库和平台服务，注册两种学科并启动各自的 `WSClient`。目录不存在或没有 `.json` 文件时记录 WARN，仍注册双 Bot。已有文件校验失败时，进程在打开数据库前退出。飞书应用各自持有凭证和聊天资源，学习记录按 `(bot_id, open_id)` 隔离。
 
 ```mermaid
 flowchart TB
@@ -54,7 +54,10 @@ flowchart TB
 | `platform/ai/` | 根据 Prompt 与 Schema 返回业务类型，负责火山分段合成和 FFmpeg 转码。外层用 `withTempWorkDir` 保持文件可用，直到上传或听音完成。 |
 | `platform/scheduler.ts` | 按插件声明注册 `Asia/Shanghai` 定时任务，负责启停和定时入口异常隔离。 |
 | `capabilities/learning/` | 编排状态机、绑定归属、命令、批改与补跑，维护仓储、FSRS 和学习卡片。 |
-| `bots/history/`、`bots/english/` | 提供学科 Prompt、Schema、音色及英语升降级算法，经学习引擎装配成独立插件。 |
+| `bots/history/` | 校验分集库、选择卷目、装配待播原稿与复盘题，提供历史批改和问答。 |
+| `bots/english/` | 提供英语大纲与短文生成、复盘和问答契约，以及音色和升降级算法。 |
+
+`LearningStrategy` 以 `contentMode` 区分内容来源。英语使用 `generated`，建轨时生成大纲，投递时生成剧本与练习。历史使用 `library`，选卷时把该卷的原稿、要点、三问及新卡随 `planned` 剧集存为 SQLite 快照，投递时读取快照。分集库重新加载后，新选卷使用更新后的内容，已建轨继续使用其快照。
 
 ## 4. 状态机与时序
 
@@ -62,8 +65,8 @@ flowchart TB
 
 ```mermaid
 stateDiagram-v2
-    [*] --> planned: 新专题大纲占位
-    planned --> ready: 生成内容并上传 OPUS
+    [*] --> planned: 建轨写入英语大纲或历史分集快照
+    planned --> ready: 装配剧集并上传 OPUS
     ready --> pushed: 音频卡发送成功
     ready --> planned: 英语切档后重置尚未发出的剧集
     pushed --> collecting: 收到首条作答
@@ -79,7 +82,9 @@ stateDiagram-v2
 
 ### 4.2 每日按用户推送与断点恢复
 
-每个 Bot 的启动巡检和每分钟定时任务共用一个巡检锁。逐人串行处理时重新读取轨道和上海时间，生成、发送和批改锁按用户独立。单人失败由 runtime 记录 ERROR 后继续下一位，下一轮可重试。
+每个 Bot 的启动巡检和每分钟定时任务共用一个巡检锁。逐人串行处理时重新读取轨道和上海时间，生成、发送和批改锁按用户独立。单人失败由 runtime 记录 ERROR 后继续下一位，下一轮可重试。历史库为空时跳过历史巡检。
+
+在 `planned → ready` 阶段，历史选取至多一张到期的 `lib:` 卡，用卡片原题替换 Q3。引擎读取同轨道当前集之前序号最大的已完成复盘。该复盘标记需要补讲且有非空 `remediationNote` 时，历史策略将它放在播报正文之前，并在展示要点中标记。库快照中的正文也用于文字追问和批改。
 
 ```mermaid
 sequenceDiagram
@@ -97,8 +102,14 @@ sequenceDiagram
         Engine->>DB: 成功后登记当日推送
     else 有 ready 或 planned 剧集
         opt 无 ready 且有 planned
-            Engine->>DB: 读取大纲、摘要、到期卡与未消费补讲
-            Engine->>AI: 生成结构化剧本
+            Engine->>DB: 查询到期卡及最近已完成复盘的补讲
+            alt generated · 英语
+                Engine->>DB: 查询大纲和前两集摘要
+                Engine->>AI: 生成结构化剧本
+            else library · 历史
+                Engine->>DB: 读取建轨时保存的剧集快照
+                Note over Engine: 组装补讲、原稿与 Q3
+            end
             Note over Engine,Feishu: 外层 withTempWorkDir 覆盖合成、转码与上传
             Engine->>AI: 分段合成并转 OPUS
             Engine->>Feishu: 上传 OPUS 并取得 file_key
@@ -110,7 +121,7 @@ sequenceDiagram
         else 发卡失败
             Note over Engine,DB: 保留 ready，补跑或 /now 复用 file_key
         end
-    else 大纲耗尽
+    else 剧集耗尽
         Engine->>Feishu: 发送专题完结卡
         Engine->>DB: 同事务置轨道 completed 并登记当日推送
     end
@@ -149,5 +160,5 @@ sequenceDiagram
 
 - Node.js、TypeScript 和飞书官方 SDK 承载长连接。V1 用户操作由单聊、命令与卡片提供。
 - SQLite WAL 与 Drizzle 支持本地事务、统一迁移与 Studio 查库。运行态日志使用 `pino`。
-- DeepSeek 处理文本，百炼原生听音同时服务两种学科。火山豆包合成音频，FFmpeg 负责拼接与转码。
+- DeepSeek 用于英语内容生成、双 Bot 文字批改与问答，以及历史离线导入时的学习资料提取。百炼负责双 Bot 听音批改，火山豆包合成音频，FFmpeg 负责拼接与转码。
 - 新学习 Bot 提供自己的 `LearningStrategy` 并在装配入口注册。非学习 Bot 可直接实现 `FeishuBotPlugin`。

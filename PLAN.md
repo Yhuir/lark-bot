@@ -70,3 +70,14 @@ M1–M6 共用命令 `pnpm typecheck && pnpm test`，均须退出 0。`git statu
 | M6 | 待真机验收 | 实现提交 `b875486`；`pnpm typecheck && pnpm test`（68/68，含架构门禁覆盖 `src/main.ts`）、`pnpm build`（生成 `dist/main.js`）与缺凭证入口快速失败校验全绿；独立 Review R1 裁决 `SHIP_WITH_NOTES`（`spec_passed: true`，`must_fix: []`，附 1 条 `scripts/smoke.ts` 错误信息脱敏收口备注）；未决项：当前环境无真实 `.env`，Stage A 外部 API 冒烟（`pnpm smoke`）与 Stage B 飞书 V7.49+ 客户端 5 步验收待配置真实凭证后执行 |
 
 每次交接补记实现提交 SHA、命令结果、Review 结论与未决项。
+
+## 历史本地分集库改版 · Windows 私有数据同步
+
+- 基线 `bf9e7db` 已实现历史 `library` 策略、离线导入、建轨快照和 `lib:` 到期卡隔离。英语使用 `generated` 策略。
+- 本轮更新 `scripts/deploy-{remote.sh,win.ps1}`、`README.md`、`PLAN.md`、`docs/01-PRD.md` 至 `docs/04-SETUP-AND-OPERATIONS.md`。代码通过 Git bundle 部署，私有分集库由 `--sync-history-library` 选项通过独立 SCP 传输。运维步骤见 [离线导入与 Windows 同步](./docs/04-SETUP-AND-OPERATIONS.md#53-历史分集库离线导入与-windows-同步)。
+
+### 验收清单
+
+- 本地部署入口通过 `bash -n scripts/deploy-remote.sh`，`scripts/deploy-remote.sh --help` 显示同步与路径参数。
+- `pnpm typecheck`、`pnpm test`、`pnpm build` 通过，测试覆盖历史格式校验、导入、快照和抽卡，以及双 Bot 学习流程回归。
+- Windows 实机待验收。空库部署打印提示并通过双 Bot `ws client ready`，同步后显示 JSON 数量，库外文件保留，历史 `/topic` 可查看同步后的卷目。
