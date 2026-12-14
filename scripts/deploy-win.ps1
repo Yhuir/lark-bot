@@ -33,13 +33,15 @@ function Get-HistoryLibraryFiles([string]$Directory) {
     }
 }
 
-function Sync-HistoryLibrary([string]$Directory, [string]$Archive) {
+function Sync-HistoryLibrary([string]$Directory, [string]$Archive, [string]$TarExe, [switch]$ForceLocalTar) {
     $parent = Split-Path -Parent $Directory
     if (-not $parent) { $parent = $Directory }
     $staging = Join-Path $parent ('.history-library-' + [Guid]::NewGuid().ToString('N'))
     try {
         $incoming = [IO.Directory]::CreateDirectory((Join-Path $staging 'incoming')).FullName
-        Invoke-Step tar @('-xzf', $Archive, '-C', $incoming)
+        $tarArgs = @('-xzf', $Archive, '-C', $incoming)
+        if ($ForceLocalTar) { $tarArgs = @('--force-local') + $tarArgs }
+        Invoke-Step $TarExe $tarArgs
         $files = @(Get-HistoryLibraryFiles $incoming)
         if (-not $files.Count) { throw "Archive contains no .json files: $Archive" }
 
@@ -153,8 +155,21 @@ try {
         $missing = @('git', 'node', 'pnpm', 'ffmpeg', 'ffprobe', 'nssm' | Where-Object {
             -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue)
         })
-        if ($resolvedLibrary -and -not (Get-Command tar -CommandType Application -ErrorAction SilentlyContinue)) {
-            $missing += 'tar'
+        $TarExe = ''
+        $ForceLocalTar = $false
+        if ($resolvedLibrary) {
+            $winTar = Join-Path $env:SystemRoot 'System32\tar.exe'
+            if (Test-Path -LiteralPath $winTar -PathType Leaf) {
+                $TarExe = $winTar
+            } else {
+                $tarCmd = Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($tarCmd) {
+                    $TarExe = $tarCmd.Source
+                    $ForceLocalTar = $true
+                } else {
+                    $missing += 'tar'
+                }
+            }
         }
         if ($missing.Count) { throw "Missing commands on PATH: $($missing -join ', ')." }
         $NodeExe = (Get-Command node -CommandType Application | Select-Object -First 1).Source
@@ -231,7 +246,7 @@ try {
         }
     }
 
-    if ($resolvedLibrary) { Sync-HistoryLibrary $libraryDir $resolvedLibrary }
+    if ($resolvedLibrary) { Sync-HistoryLibrary $libraryDir $resolvedLibrary $TarExe -ForceLocalTar:$ForceLocalTar }
     $libraryCount = @(Get-HistoryLibraryFiles $libraryDir).Count
     if ($libraryCount -gt 0) {
         Write-Host "检测到 $libraryCount 份历史分集库文件"
