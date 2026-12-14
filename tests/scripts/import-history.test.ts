@@ -206,6 +206,13 @@ test("prefers paragraph boundaries, uses the minimum and merges a short tail onl
   ]);
   const noRoom = splitEpisodes([{ title: "孤立短尾", paragraphs: ["春".repeat(1750), "秋".repeat(300)] }]);
   assert.deepEqual(noRoom.map(({ audioScript }) => audioScript.length), [1750, 300]);
+
+  const balanced = splitEpisodes([{ title: "均衡章", paragraphs: ["甲".repeat(600), "乙".repeat(600), "丙".repeat(600), "丁".repeat(300)] }], {
+    minChars: 1400, targetChars: 1950, maxChars: 2000,
+  });
+  assert.deepEqual(balanced.map(({ title, audioScript }) => [title, audioScript.length]), [
+    ["均衡章（上）", 1202], ["均衡章（下）", 902],
+  ]);
 });
 
 test("splits long paragraphs at sentence ends, numbers three or more parts and preserves every character", () => {

@@ -340,14 +340,19 @@ export function splitEpisodes(chapters: readonly Chapter[], options: SplitOption
   }
   const episodes: EpisodeDraft[] = [];
   for (const { title, paragraphs } of chapters) {
+    const chapterLength = paragraphs.reduce((sum, p, i) => sum + p.length + (i > 0 ? 2 : 0), 0);
+    const shouldBalance = chapterLength > maxChars && paragraphs.length > 1;
+    const chunkCount = shouldBalance ? Math.max(2, Math.ceil(chapterLength / targetChars)) : 1;
+    const effectiveTarget = shouldBalance ? Math.min(targetChars, Math.ceil(chapterLength / chunkCount)) : targetChars;
+    const effectiveMin = shouldBalance ? Math.min(minChars, Math.floor(effectiveTarget * 0.8)) : minChars;
     const parts: { separator: string; text: string }[] = [];
     let current = { separator: "", text: "" };
     for (const paragraph of paragraphs) {
       let separator = "\n\n";
       for (const part of paragraphParts(paragraph, maxChars, title)) {
         const combinedLength = current.text.length + separator.length + part.length;
-        if (current.text && combinedLength > targetChars &&
-            (current.text.length >= minChars || combinedLength > maxChars)) {
+        if (current.text && combinedLength > effectiveTarget &&
+            (current.text.length >= effectiveMin || combinedLength > maxChars)) {
           parts.push(current);
           current = { separator, text: "" };
         }
