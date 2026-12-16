@@ -273,7 +273,7 @@ test("dry run logs chapter, skipped file, limited episode and total, without ext
   // A directory at .env makes opening it fail, so the CLI must skip dotenv entirely.
   await mkdir(join(directory, ".env"));
   const script = fileURLToPath(new URL("../../scripts/import-history.ts", import.meta.url));
-  const tsx = fileURLToPath(import.meta.resolve("tsx"));
+  const tsx = import.meta.resolve("tsx");
   const { stdout } = await promisify(execFile)(process.execPath, ["--import", tsx, script, ...args], { cwd: directory });
   assert.equal(stdout.trim(), logs.join("\n"));
 });
@@ -314,7 +314,7 @@ test("formal import extracts only the selected episodes and writes a validated t
 test("checks positive limits and resolves default output from .env HISTORY_LIBRARY_PATH", async (t) => {
   const args = ["--input", "原稿.txt", "--id", "book", "--title", "历史"];
   assert.equal(parseImportArgs(args)?.out, undefined);
-  assert.equal(resolveImportOutPath(parseImportArgs(args)!, { HISTORY_LIBRARY_PATH: "/example/library" }), "/example/library/book.json");
+  assert.equal(resolveImportOutPath(parseImportArgs(args)!, { HISTORY_LIBRARY_PATH: "/example/library" }), join("/example/library", "book.json"));
   assert.equal(resolveImportOutPath(parseImportArgs(args)!, { HISTORY_LIBRARY_PATH: "   " }), join("./data/history-library", "book.json"));
   assert.throws(() => parseImportArgs([...args, "--limit", "0"]), /--limit 必须是正整数/);
   assert.throws(() => parseImportArgs([...args, "--limit", "2.5"]), /--limit 必须是正整数/);

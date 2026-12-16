@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { isBuiltin } from "node:module";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, normalize, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -178,10 +178,10 @@ test("architecture diagnostics locate import, catch and Zod violations and allow
   const host = ts.createCompilerHost(options);
   const { fileExists, directoryExists, getSourceFile } = host;
   const paths = [...contents.keys()];
-  host.fileExists = (path) => contents.has(path) || fileExists(path);
-  host.directoryExists = (path) => paths.some((file) => file.startsWith(path + sep)) || directoryExists?.(path) === true;
+  host.fileExists = (path) => contents.has(normalize(path)) || fileExists(path);
+  host.directoryExists = (path) => paths.some((file) => file.startsWith(normalize(path) + sep)) || directoryExists?.(path) === true;
   host.getSourceFile = (path, version, onError, newFile) => {
-    const content = contents.get(path);
+    const content = contents.get(normalize(path));
     return content === undefined
       ? getSourceFile(path, version, onError, newFile)
       : ts.createSourceFile(path, content, version, true);

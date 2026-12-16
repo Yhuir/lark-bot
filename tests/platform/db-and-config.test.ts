@@ -215,14 +215,16 @@ test("deduplicates per Bot, rolls back with the caller, and expires events older
 
 test("upgrades populated 0000 atomically, backfills card owners and preserves every FSRS field", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "lark-legacy-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = openDb(join(dir, "legacy.db"));
+  const sqlite = db.$client;
+  t.after(() => {
+    sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   mkdirSync(join(dir, "meta"));
   const journal = JSON.parse(readFileSync(new URL("../../drizzle/meta/_journal.json", import.meta.url), "utf8"));
   writeFileSync(join(dir, "meta/_journal.json"), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 1) }));
   copyFileSync(new URL("../../drizzle/0000_initial.sql", import.meta.url), join(dir, "0000_initial.sql"));
-  const db = openDb(join(dir, "legacy.db"));
-  const sqlite = db.$client;
-  t.after(() => sqlite.close());
   migrate(db, { migrationsFolder: dir });
   sqlite.exec(`
     INSERT INTO learning_tracks (id, bot_id, open_id, chat_id, topic, status, created_at, updated_at)

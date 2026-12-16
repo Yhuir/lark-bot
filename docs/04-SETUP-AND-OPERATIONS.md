@@ -233,6 +233,15 @@ sqlite3 /opt/lark-bot/data/lark-bot.db ".backup '/opt/backups/lark-bot-$(date +%
 
 **首次准备。** 在 Windows 上启用 OpenSSH Server，为部署账户配置密钥登录和服务管理权限。在固定目录检出目标分支，按第 4 节准备仓库根目录的 `.env`，使用 `LOG_LEVEL=info`（或 `debug`、`trace`）让就绪消息写入日志。安装 Git、Node.js 22+、项目锁定版本的 pnpm、FFmpeg（含 ffprobe）和 NSSM，并将工具目录加入 PATH。服务默认以 LocalSystem 运行，该账户需要读取程序和配置、执行 Node 和 FFmpeg，并能写入数据与日志目录。部署账户和服务使用的工具目录应仅允许受信任的管理员或部署账户写入。 [NSSM 命令参考](https://nssm.cc/commands)
 
+若 SSH 终端找不到已安装的 Node 或测试报 `spawn ffmpeg ENOENT`，可在当前 PowerShell 会话中重新读取系统和用户 PATH，再运行验证。部署脚本会自动合并这些路径。
+
+```powershell
+$env:Path = ([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';'
+Get-Command node, pnpm.cmd, ffmpeg, ffprobe
+pnpm.cmd typecheck
+if ($LASTEXITCODE -eq 0) { pnpm.cmd test }
+```
+
 在 Windows 仓库根目录的管理员 PowerShell 中运行以下命令，即可按当前检出的代码安装服务。已有服务时，`-Install` 会重新应用配置。首次运行前请关闭同目录中手工启动的 Bot 进程，确保数据库只有服务在使用。
 
 ```powershell
