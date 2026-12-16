@@ -70,9 +70,22 @@ interface GeneratedContent {
 
 export interface LibraryEpisodeSnapshot extends GeneratedOutlineItem, GeneratedEpisodePayload {}
 
+export interface LibraryTopicListItem {
+  readonly id: string;
+  readonly title: string;
+  readonly episodeCount: number;
+}
+
+export interface LibraryTopicOverview {
+  readonly id: string;
+  readonly title: string;
+  readonly episodes: ReadonlyArray<{ orderIndex: number; title: string; charCount: number }>;
+}
+
 interface LibraryContent {
-  readonly topics: readonly { title: string; episodeCount: number }[];
+  readonly topics: readonly LibraryTopicListItem[];
   readonly dueCardKeyPrefix?: string;
+  getTopicOverview(topicId: string): LibraryTopicOverview | undefined;
   resolveTopic(query?: string): { title: string; episodes: readonly LibraryEpisodeSnapshot[] } | undefined;
   assembleEpisode(input: {
     snapshot: GeneratedEpisodePayload;

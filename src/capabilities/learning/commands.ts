@@ -4,9 +4,10 @@ export type LevelUpTarget = Exclude<LearningLevel, "L1">;
 type LearningCommand =
   | { kind: "start" | "now" | "skip" | "submit" | "stats" | "help" }
   | { kind: "settings" }
+  | { kind: "catalog" }
   | { kind: "time"; action: "show" }
   | { kind: "time"; action: "set"; minute: number }
-  | { kind: "topic"; topic?: string }
+  | { kind: "topic"; topic: string }
   | { kind: "ask"; question: string }
   | { kind: "level"; level: LearningLevel }
   | { kind: "invalid"; reason: string };
@@ -16,6 +17,7 @@ const menuCommands = new Map([
   ["提交批改", "/submit"],
   ["跳过本集", "/skip"],
   ["切换专题", "/topic"],
+  ["课程目录", "/catalog"],
   ["学习进度", "/stats"],
   ["学习设置", "/settings"],
   ["使用帮助", "/help"],
@@ -32,8 +34,12 @@ export function parseLearningCommand(text: string, allowTopicListing = false): L
   switch (command) {
     case "topic":
       if (argument) return { kind: "topic", topic: argument };
-      if (allowTopicListing) return { kind: "topic" };
+      if (allowTopicListing) return { kind: "catalog" };
       return { kind: "invalid", reason: "请发送 /topic <你想学的主题>，例如：/topic 宋朝经济。" };
+    case "catalog":
+      if (argument) return { kind: "invalid", reason: "/catalog 无需参数。" };
+      if (allowTopicListing) return { kind: "catalog" };
+      return { kind: "invalid", reason: "当前课程不支持本地目录，请发送 /topic <你想学的主题>。" };
     case "ask":
       return argument ? { kind: "ask", question: argument } : { kind: "invalid", reason: "请发送 /ask <问题>。" };
     case "level":

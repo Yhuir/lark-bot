@@ -13,7 +13,18 @@ export function createHistoryStrategy(voiceType: string, library: HistoryLibrary
     dueCardKeyPrefix: "lib:",
     hideTranscriptByDefault: false,
     getVoiceConfig: () => ({ voiceType, speedRatio: 1.0 }),
-    topics: library.topics.map(({ title, episodes }) => ({ title, episodeCount: episodes.length })),
+    topics: library.topics.map(({ id, title, episodes }) => ({ id: id.trim(), title, episodeCount: episodes.length })),
+    getTopicOverview(topicId) {
+      const topic = library.topics.find(({ id }) => id.trim() === topicId);
+      if (!topic) return undefined;
+      return {
+        id: topicId,
+        title: topic.title,
+        episodes: topic.episodes.map(({ orderIndex, title, audioScript }) => ({
+          orderIndex, title, charCount: audioScript.length,
+        })),
+      };
+    },
     resolveTopic(query) {
       const topic = resolveHistoryTopic(library, query);
       if (!topic) return undefined;

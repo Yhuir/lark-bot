@@ -14,6 +14,8 @@
 
 ## 导入历史分集库
 
+在历史随身听单聊发送 `/catalog` 或无参 `/topic`，也可点「课程目录」或「切换专题」。目录卡可原地翻页，查看每集的预计时长和当前卷的学习进度，或点击「学习本卷」换卷。
+
 从 `pnpm history:import --help` 查看导入参数。可先用 `--dry-run` 预览分集，再正式导入到默认目录 `data/history-library/`。Windows 用 `pnpm deploy:win --sync-history-library` 通过 SCP 同步私有 JSON。空库时双 Bot 可照常启动，历史课程入口会提示导入。操作见 [历史分集库离线导入与 Windows 同步](./docs/04-SETUP-AND-OPERATIONS.md#53-历史分集库离线导入与-windows-同步)。
 
 ## 技术栈

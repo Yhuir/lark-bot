@@ -66,13 +66,14 @@ export class LearningRepository {
   }
 
   createTrack(
-    owner: Pick<InboundMessage, "chatId" | "openId" | "messageId">,
+    owner: Pick<InboundMessage, "chatId" | "openId">,
     topic: string,
     defaultLevel: string | null,
     episodes: readonly (GeneratedOutlineItem | LibraryEpisodeSnapshot)[],
     now: number,
+    messageId?: string,
   ) {
-    return this.write(now, owner.messageId, (tx) => {
+    return this.write(now, messageId, (tx) => {
       const previousTrack = this.latestTrack(owner.openId);
       tx.update(learningTracks).set({ status: "archived", updatedAt: now })
         .where(and(this.userTracks(owner.openId), eq(learningTracks.status, "active"))).run();
@@ -110,6 +111,11 @@ export class LearningRepository {
 
   private trackEpisodes(trackId: number) {
     return and(eq(learningEpisodes.botId, this.botId), eq(learningEpisodes.trackId, trackId));
+  }
+
+  episodeStatuses(trackId: number) {
+    return this.db.select({ orderIndex: learningEpisodes.orderIndex, status: learningEpisodes.status })
+      .from(learningEpisodes).where(this.trackEpisodes(trackId)).all();
   }
 
   private episodeInState(episode: LearningEpisode, statuses: readonly EpisodeStatus[]) {

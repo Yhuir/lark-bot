@@ -60,7 +60,12 @@ test("loads a public-domain sample and resolves it by default, title, id and nor
   const strategy = createHistoryStrategy("history-voice", library);
   assert.equal(strategy.contentMode, "library");
   assert.equal(strategy.dueCardKeyPrefix, "lib:");
-  assert.deepEqual(strategy.topics, [{ title: "史记", episodeCount: 2 }]);
+  assert.deepEqual(strategy.topics, [{ id: "shiji", title: "史记", episodeCount: 2 }]);
+  assert.deepEqual(strategy.getTopicOverview("shiji"), {
+    id: "shiji", title: "史记",
+    episodes: shiji.episodes.map(({ orderIndex, title, audioScript }) => ({ orderIndex, title, charCount: audioScript.length })),
+  });
+  assert.equal(strategy.getTopicOverview("太史公书"), undefined);
   assert.ok(!("buildOutlinePrompt" in strategy));
   assert.ok(!("buildEpisodePrompt" in strategy));
 });

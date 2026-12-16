@@ -48,7 +48,7 @@ lark-bot/
 │   │       ├── fsrs.ts                  # ts-fsrs 纯函数封装
 │   │       ├── strategy.ts              # LearningStrategy 领域策略契约
 │   │       ├── cards.ts                 # 学习场景 Card JSON 2.0 模板（音频/盲听折叠/提醒/反馈/升级/完结/统计）
-│   │       ├── commands.ts              # 斜杠命令解析（/start /topic /now /skip /submit /ask /stats /level）
+│   │       ├── commands.ts              # 斜杠命令与菜单文本解析，含历史 /catalog
 │   │       └── engine.ts                # 学习闭环编排引擎（核心用例 + 状态机 + 防漏听 + 完结与休眠补跑）
 │   └── bots/                            # 【Layer 3】独立即插即拔 Bot 插件（物理隔离、互不引用）
 │       ├── history/
@@ -317,9 +317,22 @@ interface GeneratedContent {
 
 export interface LibraryEpisodeSnapshot extends GeneratedOutlineItem, GeneratedEpisodePayload {}
 
+export interface LibraryTopicListItem {
+  readonly id: string;
+  readonly title: string;
+  readonly episodeCount: number;
+}
+
+export interface LibraryTopicOverview {
+  readonly id: string;
+  readonly title: string;
+  readonly episodes: ReadonlyArray<{ orderIndex: number; title: string; charCount: number }>;
+}
+
 interface LibraryContent {
-  readonly topics: readonly { title: string; episodeCount: number }[];
+  readonly topics: readonly LibraryTopicListItem[];
   readonly dueCardKeyPrefix?: string;
+  getTopicOverview(topicId: string): LibraryTopicOverview | undefined;
   resolveTopic(query?: string): { title: string; episodes: readonly LibraryEpisodeSnapshot[] } | undefined;
   assembleEpisode(input: {
     snapshot: GeneratedEpisodePayload;
@@ -521,6 +534,8 @@ PRAGMA temp_store = MEMORY;
 - **去重**。键为 `${botId}:msg:${messageId}`。分发前查询 `processed_events` 并挡住同键在途重入。学习处理器有业务写库时，在同一事务内写入该键（典型如保存作答或新建专题）；无业务写库时，在处理器成功处理或接收任务后记账。写库尚未成功且处理抛错时保留重投机会。背景命令部分完成时以业务状态恢复，例如 `/now` 复用 `ready`。
 - **回调**。取 `data.operator.open_id`、`data.context.open_chat_id`、`data.context.open_message_id`、`data.action.value`。网关使用插件注入的 `cardActionSchema` 安全解析，对非法负载记录 `WARN` 并返回错误 Toast。学习引擎只接收强类型动作，校验 Bot、轨道及目标剧集的归属和有效状态。回调不写入 `processed_events`，旧卡或重复操作均返回明确 Toast。已完成剧集的提交按钮允许恢复反馈，见 §5.3。
 - **回包**。3 秒内返回响应。`resp.card` 存在时，返回 `{ toast: resp.toast, card: { type: 'raw', data: resp.card } }`；否则仅返回 Toast 或空响应。LLM、TTS 与长耗时工作由 `ctx.runInBackground` 执行。 [回调接收方式](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)
+- **历史课程目录**。`/catalog`、无参 `/topic` 以及「课程目录」「切换专题」在历史单聊打开同一张卡。建轨前的 `openId` / `chatId` 绑定保存在插件进程内，服务重启后首次浏览者重新打开目录。建轨后从轨道读取绑定。回调沿用网关校验与会话归属检查。
+- **目录卡动作**。`catalog_topics` 和 `catalog_episodes` 在原卡翻页，每页 6 卷或 10 集，页码超界时钳制。分集卡用原稿字数除以 230 估算分钟数，取一位小数。当前卷按分集序号关联活跃轨道状态。`select_topic` 使用已有换卷事务和在途锁，选择当前卷时保留已有进度，成功换卷后原地更新目录。目录查询与选卷均无需调用模型。
 
 #### 4.1.2 文件与消息 SDK 调用
 
@@ -570,6 +585,13 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
     trackId: z.number().int().positive(),
     targetLevel: z.enum(['L2', 'L3', 'L4']),
   }),
+  z.object({ action: z.literal('catalog_topics'), page: z.number().int().min(1) }),
+  z.object({
+    action: z.literal('catalog_episodes'),
+    topicId: z.string().trim().min(1),
+    page: z.number().int().min(1),
+  }),
+  z.object({ action: z.literal('select_topic'), topicId: z.string().trim().min(1) }),
 ]);
 ```
 
@@ -649,7 +671,7 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 2. `submit_review` 或 `/submit` 同步查验归属、活跃状态与 该用户在 `gradingByUser` 中的批改锁，读取按 `created_at ASC, id ASC` 排序的前 10 条作答 ID。0 条即提示先作答。已有锁时返回「正在批改中，请勿重复提交」。锁定并登记后台任务后立即应答，后台按该 ID 快照原顺序读取；批改期间继续作答提示「正在批改中，请等待反馈返回」，`/skip` 或跳过按钮提示「正在批改中，无法跳过」。后台在 `finally` 释放锁。
 3. 批改失败且未落库时保留作答与 `collecting`，用户可再次提交。批改落库成功且 `completed`、`feedback_json` 非空时，原卡提交按钮在校验归属后允许重发同一反馈。 `/submit` 在无当前阻塞集时重发该 Bot 同一绑定用户最近一次已完成反馈。如有更新的阻塞集，原卡提交回明确旧卡提示，`/submit` 处理当前集。旧卡跳过或无效升档只回明确 Toast。
 4. 反馈重发在受追踪任务中只发已有反馈卡。发卡在回调应答预算内成功时回 Toast「批改已完成，已重新发送反馈卡片」。发卡较慢时先在 3 秒内回「批改已完成，正在重新发送反馈卡片」，由同一任务继续发卡；失败由 runtime 提示。 `/submit` 用文字回复相同结果。重发不调用模型、不再写 FSRS。
-5. `/skip` 仅对当前阻塞集生效，落库为 `skipped` 后立即申请推送下一集。 `/topic` 成功生成新大纲后，在同一事务归档旧活跃轨道并创建新轨道及大纲。批改及生成/发卡在途时拒绝会改变其前提的跳过、换专题或档位操作，返回稍后再试提示。
+5. `/skip` 仅对当前阻塞集生效，落库为 `skipped` 后立即申请推送下一集。换专题时在同一事务归档旧活跃轨道，并创建新轨道及分集。历史保存本地分集快照，英语在生成大纲成功后写入。批改及生成/发卡在途时拒绝会改变其前提的跳过、换专题或档位操作，返回稍后再试提示。
 
 ### 5.4 英语等级与统计
 

@@ -9,7 +9,8 @@ import { createHistoryBotPlugin } from "../../src/bots/history/index.js";
 import { loadHistoryLibraryFromEntries, type HistoryLibrary } from "../../src/bots/history/library.js";
 import { historyReviewSchema } from "../../src/bots/history/schemas.js";
 import { createLearningPlugin } from "../../src/capabilities/learning/engine.js";
-import type { LearningCardAction } from "../../src/capabilities/learning/cards.js";
+import { LearningCardActionSchema, type LearningCardAction } from "../../src/capabilities/learning/cards.js";
+import { parseLearningCommand } from "../../src/capabilities/learning/commands.js";
 import {
   learningEpisodes, learningFsrsCards, learningSubmissions, learningTracks, type LearningEpisode,
 } from "../../src/capabilities/learning/schema.js";
@@ -297,11 +298,13 @@ test("history snapshots a volume, serves its original script and reviews only el
   const [first, second] = structuredClone(library.topics[0]!.episodes);
   assert.ok(first && second);
   await h.message("/help");
-  assert.match(JSON.stringify(h.lastCard().card), /\/topic  查看可选书目.*\/topic <卷名>/);
-  for (const command of ["/topic", "/topic 未知卷", "切换专题"]) {
+  assert.match(JSON.stringify(h.lastCard().card), /\/catalog.*切换专题.*课程目录.*\/topic <卷名>/);
+  for (const command of ["/catalog", "/topic", "课程目录", "切换专题"]) {
     await h.message(command);
-    assert.match(h.lastText()!, /当前可选书目\n《史记》（2 集）\n发送 \/topic/);
+    assert.match(JSON.stringify(h.lastCard().card), /📚 课程目录.*1\. 《史记》（2 集）/);
   }
+  await h.message("/topic 未知卷");
+  assert.match(h.lastText()!, /未找到该卷.*\/catalog/);
   assert.deepEqual(h.tracks(), []);
   assert.equal(h.traces.structured.length, 0);
 
@@ -394,17 +397,26 @@ test("an empty history library skips daily work and explains setup while English
   await h.daily();
   assert.equal(h.traces.texts.length, 1);
   assert.deepEqual(h.traces.failures, []);
-  for (const command of ["/start", "/now", "/topic", "/topic 史记"]) {
+  for (const command of ["/start", "/now", "/topic", "/catalog", "课程目录", "切换专题", "/topic 史记"]) {
     await h.message(command);
     assert.match(h.lastText()!, /尚未导入.*pnpm history:import/);
   }
   assert.equal(h.episodes()[0]!.status, "planned");
   assert.deepEqual(h.traces.structured, []);
   assert.deepEqual(h.traces.uploads, []);
+  assert.deepEqual(h.traces.sent, []);
   const english = harness(t, { english: true, db: h.db });
+  for (const command of ["/catalog", "课程目录"]) {
+    await english.message(command);
+    assert.equal(english.lastText(), "当前课程不支持本地目录，请发送 /topic <你想学的主题>。");
+  }
+  assert.deepEqual(english.tracks(), []);
+  assert.deepEqual(english.traces.structured, []);
   await english.message("/now");
   assert.equal(english.episodes()[0]!.status, "pushed");
   assert.equal(english.traces.structured.length, 2);
+  const unsupported = await english.action({ action: "select_topic", topicId: "shiji" });
+  assert.deepEqual(unsupported.toast, { type: "error", content: "当前课程不支持本地目录。" });
 });
 
 test("legacy history outlines require a catalog switch and library snapshots roll back together", async (t) => {
@@ -443,6 +455,174 @@ function savedFeedback(episode: LearningEpisode): ReviewGradeResult {
   assert.ok(episode.feedbackJson);
   return JSON.parse(episode.feedbackJson) as ReviewGradeResult;
 }
+
+test("validates catalog command arguments and card payloads at the boundary", () => {
+  for (const command of ["/catalog", "/topic", "课程目录", "切换专题"]) {
+    assert.deepEqual(parseLearningCommand(command, true), { kind: "catalog" });
+  }
+  for (const allowTopicListing of [true, false]) {
+    assert.deepEqual(parseLearningCommand("/catalog 史记", allowTopicListing), {
+      kind: "invalid", reason: "/catalog 无需参数。",
+    });
+  }
+  assert.deepEqual(LearningCardActionSchema.parse({ action: "catalog_episodes", topicId: " shiji ", page: 1 }),
+    { action: "catalog_episodes", topicId: "shiji", page: 1 });
+  for (const value of [
+    { action: "catalog_topics", page: 0 },
+    { action: "catalog_topics", page: 1.5 },
+    { action: "catalog_episodes", topicId: "shiji", page: "1" },
+    { action: "select_topic", topicId: " " },
+  ]) {
+    assert.equal(LearningCardActionSchema.safeParse(value).success, false);
+  }
+});
+
+test("history catalog paginates in place, binds the first visitor, and switches volumes without resetting the current one", async (t) => {
+  clock(t);
+  const sample = readHistoryFixture().topics[0]!.episodes[0]!;
+  const library: HistoryLibrary = { topics: Array.from({ length: 8 }, (_, index) => {
+    const number = index + 1;
+    return {
+      id: `volume-${number}`, title: `第 ${number} 卷`,
+      episodes: Array.from({ length: number === 7 ? 12 : 1 }, (_, episodeIndex) => ({
+        ...sample, orderIndex: episodeIndex + 1, title: `故事 ${episodeIndex + 1}`, audioScript: "史".repeat(1932),
+        newCards: sample.newCards.map((item, cardIndex) => ({
+          ...item, cardKey: `lib:${number}-${episodeIndex}-${cardIndex}`,
+        })),
+      })),
+    };
+  }) };
+  const h = harness(t, { historyLibrary: library });
+  const buttonValue = (card: CardSend["card"], label: string) => {
+    const button = cardButtonRows(card).flat().find((button) => button.label === label);
+    assert.ok(button, `Missing button ${label}`);
+    return button.value;
+  };
+  const otherChat = { ...owner, chatId: "chat-other" };
+  const otherUser = { ...owner, openId: secondUser.openId };
+
+  await h.message("/catalog");
+  const first = h.lastCard().card;
+  assert.match(JSON.stringify(first), /📚 课程目录 · 第 1\/2 页.*6\. 《第 6 卷》（1 集）/);
+  assert.doesNotMatch(JSON.stringify(first), /第 7 卷|上一页/);
+  assert.deepEqual(h.tracks(), []);
+  for (const from of [otherChat, otherUser]) {
+    for (const value of [
+      buttonValue(first, "下一页"), buttonValue(first, "看目录"), buttonValue(first, "学习本卷"),
+    ]) {
+      const rejected = await h.action(value, from);
+      assert.deepEqual(rejected.toast, { type: "error", content: "请在本人已绑定的单聊中操作。" });
+      assert.equal(rejected.card, undefined);
+    }
+  }
+  await h.message("/catalog", otherChat);
+  assert.equal(h.traces.sent.length, 1);
+
+  const second = (await h.action(buttonValue(first, "下一页"))).card!;
+  assert.match(JSON.stringify(second), /📚 课程目录 · 第 2\/2 页.*7\. 《第 7 卷》（12 集）.*8\. 《第 8 卷》/);
+  assert.doesNotMatch(JSON.stringify(second), /第 6 卷|下一页/);
+  assert.deepEqual((await h.action(buttonValue(second, "上一页"))).card, first);
+  assert.deepEqual((await h.action({ action: "catalog_topics", page: 99 })).card, second);
+  for (const value of [
+    { action: "catalog_episodes", topicId: "unknown", page: 1 },
+    { action: "select_topic", topicId: "第 7 卷" },
+  ] as const) {
+    assert.equal((await h.action(value)).toast?.type, "error");
+  }
+
+  const episodePage = buttonValue(second, "看目录");
+  const seventh = (await h.action(episodePage)).card!;
+  assert.match(JSON.stringify(seventh), /📖 第 7 卷（共 12 集 · 第 1\/2 页）.*第 1 集 · 故事 1（约 8\.4 分钟）.*第 10 集/);
+  assert.doesNotMatch(JSON.stringify(seventh), /第 11 集|✅|🎧|⏭|⬜|史{2}/);
+  const later = (await h.action(buttonValue(seventh, "下一页"))).card!;
+  assert.match(JSON.stringify(later), /第 2\/2 页.*第 11 集.*第 12 集/);
+  assert.doesNotMatch(JSON.stringify(later), /第 10 集|下一页/);
+  assert.deepEqual((await h.action({ action: "catalog_episodes", topicId: "volume-7", page: 99 })).card, later);
+  assert.deepEqual((await h.action(buttonValue(later, "上一页"))).card, seventh);
+  assert.deepEqual((await h.action(buttonValue(later, "返回书目"))).card, second);
+
+  const select = buttonValue(later, "学习本卷");
+  const selected = await h.action(select);
+  assert.deepEqual(selected.toast, {
+    type: "success", content: "已切换到《第 7 卷》，发送 /now 或点击「听今日课程」开始收听",
+  });
+  assert.match(JSON.stringify(selected.card), /第 2\/2 页.*《第 7 卷》（12 集） · 当前学习中/);
+  assert.equal(cardButtonRows(selected.card!)[0]!.length, 1);
+  const original = h.tracks()[0]!;
+  assert.deepEqual({ chatId: original.chatId, openId: original.openId }, owner);
+  assert.equal(h.episodes().length, 12);
+
+  const statuses = ["completed", "pushed", "collecting", "ready", "skipped", "planned"] as const;
+  const markers = ["✅", "🎧", "🎧", "🎧", "⏭", "⬜"];
+  for (const [index, status] of statuses.entries()) {
+    h.db.update(learningEpisodes).set({ status }).where(eq(learningEpisodes.id, h.episodes()[index]!.id)).run();
+  }
+  const active = (await h.action(episodePage)).card!;
+  for (const [index, marker] of markers.entries()) {
+    assert.ok(JSON.stringify(active).includes(`${marker} 第 ${index + 1} 集 · 故事 ${index + 1}`));
+  }
+  assert.doesNotMatch(JSON.stringify(active), /学习本卷/);
+  const originalEpisodes = h.episodes();
+  const repeated = await h.action(select);
+  assert.deepEqual(repeated.toast, { type: "info", content: "当前已在学习《第 7 卷》" });
+  assert.deepEqual(repeated.card, selected.card);
+  assert.deepEqual(h.tracks(), [original]);
+  assert.deepEqual(h.episodes(), originalEpisodes);
+
+  const switched = await h.action(buttonValue(selected.card!, "学习本卷"));
+  assert.match(JSON.stringify(switched.card), /《第 8 卷》（1 集） · 当前学习中/);
+  assert.deepEqual(h.tracks().map(({ topic, status }) => [topic, status]), [
+    ["第 7 卷", "archived"], ["第 8 卷", "active"],
+  ]);
+  assert.deepEqual(h.episodes().slice(0, 12), originalEpisodes);
+  assert.deepEqual(h.traces.structured, []);
+  assert.deepEqual(h.traces.uploads, []);
+  assert.equal(h.traces.sent.length, 1);
+});
+
+test("history catalog selection respects delivery and grading locks", async (t) => {
+  clock(t);
+  const library = readHistoryFixture();
+  const another = structuredClone(library.topics[0]!);
+  another.id = "another";
+  another.title = "另一卷";
+  library.topics.push(another);
+  const h = harness(t, { historyLibrary: library });
+  await h.message("/start");
+  const select = { action: "select_topic", topicId: another.id } as const;
+  const sending = waitPoint();
+  const sent = waitPoint();
+  h.controls.beforeCard = async () => { sending.resolve(); await sent.promise; };
+  const push = h.message("/now");
+  await sending.promise;
+  try {
+    const result = await h.action(select);
+    assert.equal(result.toast?.type, "warning");
+    assert.match(result.toast.content, /正在准备或发送课程/);
+    assert.equal(h.tracks().length, 1);
+  } finally {
+    sent.resolve();
+    await push;
+  }
+
+  await h.message("待批改的作答");
+  const grading = waitPoint();
+  const graded = waitPoint();
+  h.controls.beforeAI = async () => { grading.resolve(); await graded.promise; };
+  const submit = h.action({ action: "submit_review", episodeId: h.episodes()[0]!.id });
+  await grading.promise;
+  try {
+    const result = await h.action(select);
+    assert.equal(result.toast?.type, "warning");
+    assert.match(result.toast.content, /正在批改/);
+    assert.equal(h.tracks().length, 1);
+  } finally {
+    graded.resolve();
+    await submit;
+    await h.drain();
+  }
+  assert.equal((await h.action(select)).toast?.type, "success");
+});
 
 function cardElements(card: CardSend["card"]) {
   return (card.body as { elements: Record<string, unknown>[] }).elements;
@@ -1275,7 +1455,7 @@ test("routes explicit asks, free text and unprompted audio, and renders current 
 
 const secondUser = { chatId: "chat-two", openId: "user-two" };
 
-function settingsButtons(card: Record<string, unknown>) {
+function cardButtonRows(card: Record<string, unknown>) {
   return cardElements(card).filter(({ tag }) => tag === "column_set").map((row) =>
     (row.columns as { elements: { tag: string; type: string; text: { content: string };
       behaviors: { value: LearningCardAction }[] }[] }[]).map(({ elements: [button] }) => {
@@ -1319,7 +1499,7 @@ test("settings callbacks refresh the original card, authorize the chat and retai
   await h.message("/start");
   await h.message("/settings");
   const card = h.lastCard().card;
-  const rows = settingsButtons(card);
+  const rows = cardButtonRows(card);
   assert.deepEqual(rows.map((row) => row.map(({ label }) => label)),
     [["07:00", "07:30", "08:00"], ["08:30", "21:00", "暂停自动推送"], ["L1", "L2", "L3", "L4"]]);
   assert.match(JSON.stringify(card), /08:00（默认）/);
@@ -1335,7 +1515,7 @@ test("settings callbacks refresh the original card, authorize the chat and retai
   }
   const time = await h.action(rows[0]![1]!.value);
   assert.equal(time.toast?.type, "success");
-  assert.equal(settingsButtons(time.card!)[0]![1]!.type, "primary");
+  assert.equal(cardButtonRows(time.card!)[0]![1]!.type, "primary");
   await h.message("/time");
   assert.match(h.lastText()!, /07:30/);
 
@@ -1346,7 +1526,7 @@ test("settings callbacks refresh the original card, authorize the chat and retai
   assert.deepEqual(h.episodes()[0], ready);
   const level = await h.action(rows[2]![1]!.value);
   assert.equal(level.toast?.type, "success");
-  assert.equal(settingsButtons(level.card!)[2]![1]!.type, "primary");
+  assert.equal(cardButtonRows(level.card!)[2]![1]!.type, "primary");
   assertReset(h.episodes()[0]!);
   h.controls.beforeCard = () => {};
   await h.message("/now");
@@ -1364,7 +1544,7 @@ test("settings callbacks refresh the original card, authorize the chat and retai
   const history = harness(t);
   await history.message("/start");
   await history.message("/settings");
-  assert.equal(settingsButtons(history.lastCard().card).length, 2);
+  assert.equal(cardButtonRows(history.lastCard().card).length, 2);
   assert.equal((await history.action({ action: "set_level", level: "L4" })).toast?.type, "error");
   assert.equal(history.tracks()[0]!.level, null);
 });

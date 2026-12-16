@@ -3,14 +3,15 @@ import type {
   CardActionResponse, FeishuBotPlugin, InboundMessage, PlatformContext,
 } from "../../platform/plugin.js";
 import {
-  buildCompleteCard, buildEpisodeCard, buildFeedbackCard, buildHelpCard, buildReminderCard, buildSettingsCard, buildStatsCard,
-  LearningCardActionSchema, libraryTopicHint, pushTimeLabel, type LearningCardAction,
+  buildCatalogEpisodesCard, buildCatalogTopicsCard, buildCompleteCard, buildEpisodeCard, buildFeedbackCard,
+  buildHelpCard, buildReminderCard, buildSettingsCard, buildStatsCard,
+  LearningCardActionSchema, libraryTopicHint, pushTimeLabel, TOPICS_PER_PAGE, type LearningCardAction,
 } from "./cards.js";
 import { parseLearningCommand, type LevelUpTarget } from "./commands.js";
 import { LearningRepository } from "./repository.js";
 import type { LearningEpisode, LearningTrack } from "./schema.js";
 import type {
-  GeneratedEpisodePayload, LearningStrategy, LevelProgressDecision, LibraryLearningStrategy, ReviewGradeResult,
+  GeneratedEpisodePayload, LearningStrategy, LevelProgressDecision, ReviewGradeResult,
 } from "./strategy.js";
 
 interface LearningPluginOptions {
@@ -32,7 +33,7 @@ const busySkip = "正在批改中，无法跳过";
 const wrongOwner = "请在本人已绑定的单聊中操作。";
 const staleEpisode = "这张卡片已失效，请使用当前剧集的卡片。";
 const libraryNotImported = "历史分集库尚未导入，请联系管理员运行 pnpm history:import。";
-const legacyHistoryTrack = "当前为旧版历史轨道，请发送 /topic <卷名> 切换至新书目。可先发送 /topic 查看可选书目。";
+const legacyHistoryTrack = `当前为旧版历史轨道，请发送 /topic <卷名> 切换至新书目。${libraryTopicHint}`;
 
 function shanghaiTime(now: number) {
   const parts = shanghaiClock.formatToParts(now);
@@ -74,14 +75,6 @@ function nextLevel(current: string | null): LevelUpTarget | undefined {
   }
 }
 
-function libraryCatalog(topics: LibraryLearningStrategy["topics"]) {
-  return [
-    "当前可选书目",
-    ...topics.map(({ title, episodeCount }) => `《${title}》（${episodeCount} 集）`),
-    libraryTopicHint,
-  ].join("\n");
-}
-
 function levelUpFor(
   track: LearningTrack, episode: LearningEpisode, progress: LevelProgressDecision | undefined,
 ) {
@@ -101,6 +94,8 @@ export function createLearningPlugin(
   const evaluateLevelProgress = strategy.evaluateLevelProgress?.bind(strategy);
   const gradingByUser = new Map<string, number>();
   const transitions = new Map<string, "topic" | "delivery">();
+  // Before selection, only the catalog needs a binding. A saved track takes over once created.
+  const catalogBindings = new Map<string, string>();
   let dailySweepRunning = false;
   const isEnglish = strategy.botId === "english";
   const isLibrary = strategy.contentMode === "library";
@@ -133,14 +128,18 @@ export function createLearningPlugin(
     return withDeliveryLock(msg.openId, "topic", async () => {
       if (strategy.contentMode === "library") {
         const topic = strategy.resolveTopic(query);
-        if (topic) return repo.createTrack(msg, topic.title, strategy.defaultLevel, topic.episodes, Date.now());
-        await ctx.feishu.sendText(msg.chatId, libraryCatalog(strategy.topics));
-        return;
+        if (!topic) {
+          await ctx.feishu.sendText(msg.chatId, `未找到该卷。${libraryTopicHint}`);
+          return;
+        }
+        const track = repo.createTrack(msg, topic.title, strategy.defaultLevel, topic.episodes, Date.now(), msg.messageId);
+        catalogBindings.delete(msg.openId);
+        return track;
       }
       const topic = query ?? strategy.defaultTopic;
       const level = previous ? previous.level : strategy.defaultLevel;
       const { items } = await ctx.ai.generateStructured(strategy.buildOutlinePrompt(topic, level), strategy.outlineSchema);
-      return repo.createTrack(msg, topic, strategy.defaultLevel, items, Date.now());
+      return repo.createTrack(msg, topic, strategy.defaultLevel, items, Date.now(), msg.messageId);
     });
   }
 
@@ -377,8 +376,13 @@ export function createLearningPlugin(
       const command = msg.kind === "text" ? parseLearningCommand(msg.text, isLibrary) : null;
       let track = repo.activeTrack(msg.openId) ?? repo.latestTrack(msg.openId);
       const busy = busyReason(msg.openId);
-      if (track && !owns(track, msg)) {
-        if (command?.kind === "start" && !busy) {
+      const boundChatId = track?.chatId ?? catalogBindings.get(msg.openId);
+      if (boundChatId !== undefined && boundChatId !== msg.chatId) {
+        if (command?.kind !== "start" || busy) {
+          ctx.logger.warn({ openId: msg.openId, chatId: msg.chatId, messageId: msg.messageId }, "Ignored message from unbound chat");
+          return;
+        }
+        if (track) {
           if (libraryIsEmpty) {
             await reply(libraryNotImported);
             return;
@@ -387,8 +391,6 @@ export function createLearningPlugin(
           await reply(welcome(track));
           return;
         }
-        ctx.logger.warn({ openId: msg.openId, chatId: msg.chatId, messageId: msg.messageId }, "Ignored message from unbound chat");
-        return;
       }
       if (command?.kind === "invalid") {
         await reply(command.reason);
@@ -416,12 +418,16 @@ export function createLearningPlugin(
         await reply("此课程不支持 /level。");
         return;
       }
-      if (libraryIsEmpty && (!track || command?.kind === "start" || command?.kind === "now" || command?.kind === "topic")) {
+      if (libraryIsEmpty && (!track || command?.kind === "start" || command?.kind === "now"
+        || command?.kind === "topic" || command?.kind === "catalog")) {
         await reply(libraryNotImported);
         return;
       }
-      if (isLibrary && command?.kind === "topic" && command.topic === undefined) {
-        await reply(libraryCatalog(strategy.topics));
+      if (isLibrary && command?.kind === "catalog") {
+        if (!track) catalogBindings.set(msg.openId, msg.chatId);
+        await ctx.feishu.sendCard(msg.chatId, buildCatalogTopicsCard(
+          strategy.topics, 1, track?.status === "active" ? track.topic : undefined,
+        ));
         return;
       }
       if (!track || command?.kind === "topic") {
@@ -493,15 +499,57 @@ export function createLearningPlugin(
     async onCardAction(ctx, action) {
       const repo = new LearningRepository(ctx.db, ctx.botId);
       const track = repo.activeTrack(action.openId) ?? repo.latestTrack(action.openId);
-      if (!track || !owns(track, action)) {
+      const rejectUnbound = () => {
         ctx.logger.warn(
           { openId: action.openId, chatId: action.chatId, messageId: action.messageId },
           "Rejected card action from unbound user or chat",
         );
         return toast("error", wrongOwner);
-      }
+      };
+      if (track && !owns(track, action)) return rejectUnbound();
 
       const value = action.value;
+      if (value.action === "catalog_topics" || value.action === "catalog_episodes" || value.action === "select_topic") {
+        if (!track && catalogBindings.get(action.openId) !== action.chatId) return rejectUnbound();
+        if (!isLibrary) return toast("error", "当前课程不支持本地目录。");
+        if (libraryIsEmpty) return toast("error", libraryNotImported);
+
+        const activeTitle = track?.status === "active" ? track.topic : undefined;
+        if (value.action === "catalog_topics") {
+          return { card: buildCatalogTopicsCard(strategy.topics, value.page, activeTitle) };
+        }
+        const index = strategy.topics.findIndex(({ id }) => id === value.topicId);
+        if (index === -1) return toast("error", `未找到该卷。${libraryTopicHint}`);
+        const topicsPage = Math.floor(index / TOPICS_PER_PAGE) + 1;
+        if (value.action === "catalog_episodes") {
+          const topic = strategy.getTopicOverview(value.topicId);
+          if (!topic) return toast("error", `未找到该卷。${libraryTopicHint}`);
+          const progress = track?.status === "active" && track.topic === topic.title
+            ? repo.episodeStatuses(track.id) : undefined;
+          return { card: buildCatalogEpisodesCard(topic, value.page, topicsPage, progress) };
+        }
+
+        const busy = busyReason(action.openId);
+        if (busy) return toast("warning", busy);
+        const topic = strategy.resolveTopic(value.topicId);
+        if (!topic) return toast("error", `未找到该卷。${libraryTopicHint}`);
+        if (topic.title === activeTitle) {
+          return {
+            ...toast("info", `当前已在学习《${topic.title}》`),
+            card: buildCatalogTopicsCard(strategy.topics, topicsPage, activeTitle),
+          };
+        }
+        return withDeliveryLock(action.openId, "topic", async () => {
+          repo.createTrack(action, topic.title, strategy.defaultLevel, topic.episodes, Date.now());
+          catalogBindings.delete(action.openId);
+          return {
+            ...toast("success", `已切换到《${topic.title}》，发送 /now 或点击「听今日课程」开始收听`),
+            card: buildCatalogTopicsCard(strategy.topics, topicsPage, topic.title),
+          };
+        });
+      }
+
+      if (!track) return rejectUnbound();
       if (value.action === "set_push_time") {
         repo.updateDailyPushMinute(track.id, value.minute, Date.now());
         return { ...toast("success", "推送设置已保存。"), card: settings({ ...track, dailyPushMinute: value.minute }) };

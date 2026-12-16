@@ -1,13 +1,16 @@
 import { z } from "zod";
 import type { LevelUpTarget } from "./commands.js";
 import type { LearningEpisode, LearningTrack } from "./schema.js";
-import type { GeneratedEpisodePayload, ReviewGradeResult } from "./strategy.js";
+import type { GeneratedEpisodePayload, LibraryTopicListItem, LibraryTopicOverview, ReviewGradeResult } from "./strategy.js";
 
 export const LearningCardActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("set_push_time"), minute: z.number().int().min(-1).max(1439) }),
   z.object({ action: z.literal("set_level"), level: z.enum(["L1", "L2", "L3", "L4"]) }),
   z.object({ action: z.literal("submit_review"), episodeId: z.number().int().positive() }),
   z.object({ action: z.literal("skip_episode"), episodeId: z.number().int().positive() }),
+  z.object({ action: z.literal("catalog_topics"), page: z.number().int().min(1) }),
+  z.object({ action: z.literal("catalog_episodes"), topicId: z.string().trim().min(1), page: z.number().int().min(1) }),
+  z.object({ action: z.literal("select_topic"), topicId: z.string().trim().min(1) }),
   z.object({
     action: z.literal("confirm_level_up"),
     trackId: z.number().int().positive(),
@@ -96,7 +99,7 @@ export function buildFeedbackCard(
   ]);
 }
 
-export const libraryTopicHint = "发送 /topic 查看可选书目，或发送 /topic <卷名> 选卷。";
+export const libraryTopicHint = "发送 /catalog 或 /topic，也可点「切换专题」或「课程目录」打开目录，或发送 /topic <卷名> 选卷。";
 
 export function buildCompleteCard(track: Pick<LearningTrack, "topic">, completed: number, cards: number, isLibrary: boolean) {
   return card("🎉 专题完结", [
@@ -121,7 +124,7 @@ export function buildHelpCard(isEnglish: boolean, isLibrary: boolean) {
   return card("学习命令说明", [
     paragraph([
       isLibrary ? "/start  开启目录首卷或绑定当前会话" : "/start  开启默认专题或绑定当前会话",
-      isLibrary ? "/topic  查看可选书目；/topic <卷名> 选卷" : "/topic <主题>  开启指定专题",
+      isLibrary ? libraryTopicHint : "/topic <主题>  开启指定专题",
       "/now  收听下一集",
       "/skip  跳过本集并继续",
       "/submit  提交批改或重发最近反馈",
@@ -150,6 +153,71 @@ function buttonRow(buttons: ReturnType<typeof button>[]) {
     tag: "column_set", flex_mode: "flow",
     columns: buttons.map((item) => ({ tag: "column", width: "auto", elements: [item] })),
   };
+}
+
+export const TOPICS_PER_PAGE = 6;
+const EPISODES_PER_PAGE = 10;
+const CHARS_PER_MINUTE = 230;
+const episodeStatusIcon: Record<LearningEpisode["status"], string> = {
+  completed: "✅", pushed: "🎧", collecting: "🎧", ready: "🎧", skipped: "⏭", planned: "⬜",
+};
+
+function paginate<T>(items: readonly T[], requestedPage: number, pageSize: number) {
+  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+  const page = Math.min(totalPages, Math.max(1, requestedPage));
+  const start = (page - 1) * pageSize;
+  return { page, totalPages, start, items: items.slice(start, start + pageSize) };
+}
+
+function pageButtons(page: number, totalPages: number, action: (page: number) => LearningCardAction) {
+  const buttons = [];
+  if (page > 1) buttons.push(button("上一页", action(page - 1), "default"));
+  if (page < totalPages) buttons.push(button("下一页", action(page + 1), "default"));
+  return buttons;
+}
+
+export function buildCatalogTopicsCard(
+  topics: readonly LibraryTopicListItem[], requestedPage: number, activeTitle?: string,
+) {
+  const { page, totalPages, start, items } = paginate(topics, requestedPage, TOPICS_PER_PAGE);
+  const title = totalPages > 1 ? `📚 课程目录 · 第 ${page}/${totalPages} 页` : "📚 课程目录";
+  const elements = items.flatMap(({ id, title, episodeCount }, index) => {
+    const active = title === activeTitle;
+    return [
+      paragraph(`${start + index + 1}. 《${title}》（${episodeCount} 集）${active ? " · 当前学习中" : ""}`),
+      buttonRow([
+        button("看目录", { action: "catalog_episodes", topicId: id, page: 1 }, "default"),
+        ...(active ? [] : [button("学习本卷", { action: "select_topic", topicId: id }, "default")]),
+      ]),
+    ];
+  });
+  const navigation = pageButtons(page, totalPages, (page) => ({ action: "catalog_topics", page }));
+  return card(title, [...elements, ...(navigation.length ? [buttonRow(navigation)] : [])]);
+}
+
+export function buildCatalogEpisodesCard(
+  topic: LibraryTopicOverview,
+  requestedPage: number,
+  topicsPage: number,
+  progress?: ReadonlyArray<Pick<LearningEpisode, "orderIndex" | "status">>,
+) {
+  const { id, title, episodes } = topic;
+  const { page, totalPages, items } = paginate(episodes, requestedPage, EPISODES_PER_PAGE);
+  const statuses = new Map(progress?.map(({ orderIndex, status }) => [orderIndex, status]));
+  const lines = items.map(({ orderIndex, title, charCount }) => {
+    const status = statuses.get(orderIndex);
+    const marker = status ? `${episodeStatusIcon[status]} ` : "";
+    return `${marker}第 ${orderIndex} 集 · ${title}（约 ${(charCount / CHARS_PER_MINUTE).toFixed(1)} 分钟）`;
+  });
+  return card(`📖 ${title}（共 ${episodes.length} 集 · 第 ${page}/${totalPages} 页）`, [
+    paragraph(lines.join("\n")),
+    ...(progress ? [paragraph("✅ 已完成　🎧 待收听或复盘　⏭ 已跳过　⬜ 未开始")] : []),
+    buttonRow([
+      ...pageButtons(page, totalPages, (page) => ({ action: "catalog_episodes", topicId: id, page })),
+      button("返回书目", { action: "catalog_topics", page: topicsPage }, "default"),
+      ...(progress ? [] : [button("学习本卷", { action: "select_topic", topicId: id }, "primary")]),
+    ]),
+  ]);
 }
 
 export function buildSettingsCard(input: { dailyPushMinute: number | null; defaultMinute: number; level: string | null }) {
