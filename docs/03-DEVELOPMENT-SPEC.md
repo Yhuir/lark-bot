@@ -57,6 +57,11 @@ lark-bot/
 │       │   ├── schemas.ts               # 历史批改 Zod Schema
 │       │   ├── strategy.ts              # library 内容策略
 │       │   └── index.ts                 # 导出 createHistoryBotPlugin
+│       ├── history-brief/
+│       │   ├── prompts.ts               # 历史短课大纲、剧本、批改与自由追问 Prompt
+│       │   ├── schemas.ts               # 大纲、剧本、批改 Zod Schema
+│       │   ├── strategy.ts              # generated 内容策略
+│       │   └── index.ts                 # 导出 createHistoryBriefBotPlugin
 │       └── english/
 │           ├── levels.ts                # L1~L4 能力配置表 + 近 7 次滑窗升档与 ease_mode 迟滞降压纯函数
 │           ├── prompts.ts               # 英语大纲、分级短文/词块、原生音频纠音与追问 Prompt
@@ -76,7 +81,8 @@ lark-bot/
 │   ├── fixtures/history-library/       # 合成分集库样例
 │   ├── scripts/import-history.test.ts  # 导入流程与边界测试
 │   └── bots/
-│       ├── history.test.ts              # 历史策略 Prompt/Schema 与引擎集成测试
+│       ├── history.test.ts              # 历史随身听策略与分集库测试
+│       ├── history-brief.test.ts        # 历史短课策略、引擎集成与同库隔离
 │       └── english.test.ts              # 英语 L1~L4 迟滞降压/升档规则与引擎集成测试
 ├── drizzle.config.ts
 ├── tsconfig.json
@@ -257,8 +263,8 @@ export interface GeneratedOutlineItem {
 
 export interface GeneratedEpisodePayload {
   readonly title: string;
-  readonly scriptText: string;            // 英语生成稿或历史原稿
-  readonly displayTranscript: string;     // 英语盲听展开内容或历史脉络要点
+  readonly scriptText: string;            // 生成的朗读稿或历史原稿
+  readonly displayTranscript: string;     // 卡片展示的原文或要点
   readonly summary: string;
   readonly questions: readonly [string, string, string]; // 固定三问
   readonly newKnowledgeItems: readonly {  // 复盘完成后入 FSRS
@@ -380,7 +386,7 @@ export type LearningStrategy<Mode extends "generated" | "library" = "generated">
   Mode extends "generated" ? GeneratedLearningStrategy : LibraryLearningStrategy;
 ```
 
-引擎接收 `LearningStrategy<"generated" | "library">`。英语使用 `generated`，历史使用 `library`。历史旧版大纲和剧本生成 Prompt/Schema 已删除。两种模式共用批改与问答契约。纯文字批次将作答按快照顺序追加到 `prompt.user`，含音频批次以有序部件单次提交。
+引擎接收 `LearningStrategy<"generated" | "library">`。英语陪练和历史 3 分钟使用 `generated`，历史随身听使用 `library`。两种模式共用批改与问答契约。纯文字批次将作答按快照顺序追加到 `prompt.user`，含音频批次以有序部件单次提交。
 
 ### 2.4 历史分集库 JSON 契约
 
@@ -430,7 +436,7 @@ PRAGMA temp_store = MEMORY;
 | 字段名 | SQLite 类型 | 约束 | 说明 |
 |---|---|---|---|
 | `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | 轨道 ID |
-| `bot_id` | `TEXT` | `NOT NULL` | `history` / `english` 等（强制域隔离） |
+| `bot_id` | `TEXT` | `NOT NULL` | `history` / `english` / `history-brief` 等（强制域隔离） |
 | `chat_id` | `TEXT` | `NOT NULL` | 飞书单聊 `chat_id`（首次消息自动绑定） |
 | `open_id` | `TEXT` | `NOT NULL` | 飞书用户 `open_id` |
 | `topic` | `TEXT` | `NOT NULL` | 当前主题，如 `安史之乱` / `日常生活恢复` |
@@ -633,7 +639,7 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 
 两个 `openai` 客户端使用注入的 Base URL、密钥与模型，设置 `timeout: 120_000`、`maxRetries: 1`。HTTP 传输重试与下述输出修正次数各自独立。
 
-- **DeepSeek**。默认 `deepseek-flash`。Chat Completions 的结构化请求用 `response_format: { type: 'json_object' }`、`max_tokens: 4096`，显式关闭思考模式（`thinking: { type: 'disabled' }`）。System Prompt 包含 `json`，用 `z.toJSONSchema(schema)` 注入输出形状并要求顶层单一对象。英语大纲响应形如 `{ "items": [...] }`，引擎读取 `items` 后写库。双 Bot 自由问答用 `generateText`。历史离线导入另用同一 JSON 对象协议提取学习资料，客户端 `maxRetries: 0`，允许一次输出修正。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
+- **DeepSeek**。默认 `deepseek-flash`。Chat Completions 的结构化请求用 `response_format: { type: 'json_object' }`、`max_tokens: 4096`，显式关闭思考模式（`thinking: { type: 'disabled' }`）。System Prompt 包含 `json`，用 `z.toJSONSchema(schema)` 注入输出形状并要求顶层单一对象。生成的大纲响应形如 `{ "items": [...] }`，引擎读取 `items` 后写库。自由问答用 `generateText`。历史离线导入另用同一 JSON 对象协议提取学习资料，客户端 `maxRetries: 0`，允许一次输出修正。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
 - **Qwen-Omni**。使用支持多段音频与文本组合的模型，例如 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。本项目固定 `stream: true` 和 `modalities: ['text']`，同一条 user 消息中按 `created_at ASC, id ASC` 交错放入 `{ type: 'text', text }` 与 `{ type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,...', format: 'wav' } }`。批改指令及 JSON Schema 随 Prompt 传入，拼接流式 `delta.content` 形成输出，忽略无内容增量。 [百炼 Qwen-Omni](https://www.alibabacloud.com/help/zh/model-studio/qwen-omni)
 - **模型输出边界**。在 `llm.ts` 去掉可选首尾 JSON 代码围栏后执行 `schema.parse(JSON.parse(cleaned))`。仅在首次 JSON 解析或 Zod 校验失败时附上原始输出与实际解析/校验错误，做一次修正。重试保留原输入（包括音频部件）且失败直接上抛。模型 Schema 保持可转为 JSON Schema，依赖业务上下文的判定留在相应业务流程。
 
@@ -644,18 +650,18 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 ### 5.1 FSRS 与补讲
 
 - `fsrs.ts` 用 `createEmptyCard(now)` 实现 `createInitialCard(now)`，用 `fsrs(generatorParameters({ enable_fuzz: true }))` 的 `repeat(card, now)[grade].card` 实现复习。评分 `1..4` 映射 `Rating.Again / Hard / Good / Easy`。仓储往返完整的 v5 Card 参数（含 `learning_steps`）。
-- 准备剧集时从同一 `(bot_id, open_id)` 下取 `due_at <= now` 的卡，按 `due_at ASC, id ASC` 排序。历史用 `dueCardKeyPrefix: "lib:"` 隔离旧生成卡，取至多 1 张交给 `assembleEpisode`，到期统计也按此前缀查询。英语取至多 2 张交给 `buildEpisodePrompt`。`ready` 保存 `due_card_ids_json`，发卡与批改沿用这批 ID。
+- 准备剧集时从同一 `(bot_id, open_id)` 下取 `due_at <= now` 的卡，按 `due_at ASC, id ASC` 排序。历史随身听用 `dueCardKeyPrefix: "lib:"` 隔离旧生成卡，取至多 1 张交给 `assembleEpisode`，到期统计也按此前缀查询。英语陪练取至多 2 张，历史 3 分钟取至多 1 张，各自交给 `buildEpisodePrompt`。`ready` 保存 `due_card_ids_json`，发卡与批改沿用这批 ID。
 - 完成复盘时，在同一 SQLite 事务内更新剧集为 `completed`、写 `feedback_json`、调度抽中的旧卡，并将 `new_knowledge_items_json` 和英语 `extraCardsToCreate` 按 `(bot_id, open_id, card_key)` upsert。旧键只更新 `prompt/reference`，保留记忆状态；新键用 `createInitialCard(now)`。批改输出的 `reviewedCardRatings` 只接受 `due_card_ids_json` 白名单中该 Bot 当前用户的卡片，每个卡 ID 计一次，保留首条有效评分并将过滤后的结果写入反馈。跳过或归档未完成剧集时不写入新卡。
 - 生成同轨道第 `N` 集时，只查询 `order_index < N` 且 `status = 'completed'` 的剧集，按 `ORDER BY order_index DESC LIMIT 1` 取一条。仅当该集 `needs_remediation = 1` 且 `remediation_note` 非空时，将该说明传入 `previousRemediationNote`，其余情况传 `null`。新的已完成复盘成为后续补讲来源，中间跳过的剧集不改变该来源。
 
 ### 5.2 学科内容与评分契约
 
-| 契约 | 历史 | 英语 |
-|---|---|---|
-| 建轨 | 按库内卷目写入 `planned` 快照 | `{ items }` 含 10–15 集，`orderIndex` 从 1 连续递增，场景递进 |
-| 剧本 | 原稿用于播报，卡片展示离线提取的要点。有补讲时仅在播报与卡片开头加说明。 | 英文朗读稿按档位控制词数、语速与词块数，复用薄弱词块。`displayTranscript` 提供原文、按档位匹配的中文释义或要点及核心词块。 |
-| 三问 | 定稿 Q1 复述因果、Q2 追问决策。有到期 `lib:` 卡时 Q3 使用其原题，否则沿用定稿 `defaultQ3`。 | 英文复述、今日词块造句、到期旧卡抽查。无卡时 Step 3 用本集第 3 个核心词块造句。 |
-| 新卡与补讲 | 1–2 张定稿知识卡。关键遗漏或偏差用 `needsRemediation` 和 ≤100 字 `remediationNote`。 | 3–5 张核心词块卡（按档位）。典型高频病句可生成 0–2 张额外卡。 |
+| 契约 | 历史随身听 | 英语陪练 | 历史 3 分钟 |
+|---|---|---|---|
+| 建轨 | 按库内卷目写入 `planned` 快照 | `{ items }` 含 10–15 集，`orderIndex` 从 1 连续递增，场景递进 | `{ items }` 含 10–20 集，`orderIndex` 从 1 连续递增，聚焦事件与前置因果 |
+| 剧本 | 原稿用于播报，卡片展示离线提取的要点。有补讲时仅在播报与卡片开头加说明。 | 英文朗读稿按档位控制词数、语速与词块数，复用薄弱词块。`displayTranscript` 提供原文、按档位匹配的中文释义或要点及核心词块。 | `scriptText` 目标 800～1200 字，Schema 接受 700～1400 字符。`displayTranscript` 直接展示原文或要点。 |
+| 三问 | 定稿 Q1 复述因果、Q2 追问决策。有到期 `lib:` 卡时 Q3 使用其原题，否则沿用定稿 `defaultQ3`。 | 英文复述、今日词块造句、到期旧卡抽查。无卡时 Step 3 用本集第 3 个核心词块造句。 | Q1 复述主线，Q2 追问决策，Q3 依次选用到期卡、上一集事件或首集反事实。 |
+| 新卡与补讲 | 1–2 张定稿知识卡。关键遗漏或偏差用 `needsRemediation` 和 ≤100 字 `remediationNote`。 | 3–5 张核心词块卡（按档位）。典型高频病句可生成 0–2 张额外卡。 | 1–2 张因果知识卡，≤100 字的补讲说明供模型揉入下一集开篇 2–3 句。 |
 
 按作答快照计算 `audioCount`，两种学科均在有音频时调用 `evaluateAudio`，纯文字调用 `generateStructured`。调用前取 `getReviewSchema(audioCount > 0)`。历史两分支可返回同一 Schema。所有 `1..4` 离散评分字段统一使用 `z.literal([1, 2, 3, 4])`，包括 `rating`、`reviewedCardRatings[].rating`、英语 `dimensions.comprehension`、`dimensions.grammar` 和含语音分支的 `dimensions.pronunciation`。英语 Schema 必须有 `dimensions`，纯文字分支的 `pronunciation` 使用 `z.null()`。
 
@@ -671,7 +677,7 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 2. `submit_review` 或 `/submit` 同步查验归属、活跃状态与 该用户在 `gradingByUser` 中的批改锁，读取按 `created_at ASC, id ASC` 排序的前 10 条作答 ID。0 条即提示先作答。已有锁时返回「正在批改中，请勿重复提交」。锁定并登记后台任务后立即应答，后台按该 ID 快照原顺序读取；批改期间继续作答提示「正在批改中，请等待反馈返回」，`/skip` 或跳过按钮提示「正在批改中，无法跳过」。后台在 `finally` 释放锁。
 3. 批改失败且未落库时保留作答与 `collecting`，用户可再次提交。批改落库成功且 `completed`、`feedback_json` 非空时，原卡提交按钮在校验归属后允许重发同一反馈。 `/submit` 在无当前阻塞集时重发该 Bot 同一绑定用户最近一次已完成反馈。如有更新的阻塞集，原卡提交回明确旧卡提示，`/submit` 处理当前集。旧卡跳过或无效升档只回明确 Toast。
 4. 反馈重发在受追踪任务中只发已有反馈卡。发卡在回调应答预算内成功时回 Toast「批改已完成，已重新发送反馈卡片」。发卡较慢时先在 3 秒内回「批改已完成，正在重新发送反馈卡片」，由同一任务继续发卡；失败由 runtime 提示。 `/submit` 用文字回复相同结果。重发不调用模型、不再写 FSRS。
-5. `/skip` 仅对当前阻塞集生效，落库为 `skipped` 后立即申请推送下一集。换专题时在同一事务归档旧活跃轨道，并创建新轨道及分集。历史保存本地分集快照，英语在生成大纲成功后写入。批改及生成/发卡在途时拒绝会改变其前提的跳过、换专题或档位操作，返回稍后再试提示。
+5. `/skip` 仅对当前阻塞集生效，落库为 `skipped` 后立即申请推送下一集。换专题时在同一事务归档旧活跃轨道，并创建新轨道及分集。历史随身听保存本地分集快照，英语陪练和历史 3 分钟在生成大纲成功后写入。批改及生成/发卡在途时拒绝会改变其前提的跳过、换专题或档位操作，返回稍后再试提示。
 
 ### 5.4 英语等级与统计
 
@@ -714,5 +720,5 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 3. **`audio-and-ai.test.ts`**。真实 FFmpeg 拼接的 OPUS 验证 `codec_name=opus`、`channels=1`、`durationMs>0`，反解 WAV 验证 `codec_name=pcm_s16le`、`sample_rate=16000`、`channels=1`。验证临时目录消费后清理、三级分段、混合作答顺序、JSON 对象与一次带错修正。
 4. **`runtime-and-feishu.test.ts`**。单聊、消息去重时机、非法回传和 raw 响应格式、后台错误隔离、拒绝新入站以及等待已有任务落库。
 5. **`fsrs.test.ts`、`engine-fsm.test.ts`**。FSRS 纯函数和内存 SQLite 状态机，覆盖当日三分支、启动与逐分钟巡检、换题后按 Bot 和用户幂等、`ready` 重发、快照和双击、跳过、反馈重发、补讲与记忆写入事务。
-6. **`history.test.ts`、`import-history.test.ts`、`english.test.ts`**。覆盖历史库校验与标识冲突、旧卡与原稿投递、原稿读取和切分、导入与输出校验，以及英语切档、评分、到期样本门槛、7 次窗口和迟滞降压。
+6. **`history.test.ts`、`import-history.test.ts`、`english.test.ts`、`history-brief.test.ts`**。覆盖历史分集库与离线导入、英语分级与评分，以及历史短课生成、混合或纯文字复盘、补讲和两个历史 Bot 的同库隔离。
 7. **M6 真机验收**。 `pnpm smoke` 用真实环境验证 DeepSeek 对象、豆包合成并转 OPUS、百炼多段 WAV 流式听音及清理。飞书客户端执行 [M6 的 5 步](../PLAN.md#m6--装配与真机验收)。

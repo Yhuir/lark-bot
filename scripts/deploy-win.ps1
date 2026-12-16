@@ -199,9 +199,19 @@ try {
     $MainJs = Join-Path $RepoDir 'dist\main.js'
     if (-not (Test-Path -LiteralPath $MainJs -PathType Leaf)) { throw "Build did not produce $MainJs." }
     # Reuse Node's .env parser. Base64 keeps Windows PowerShell 5.1's native output decoding from changing the path.
-    $libraryPathExpression = "const value = require('node:util').parseEnv(require('node:fs').readFileSync('.env', 'utf8')).HISTORY_LIBRARY_PATH?.trim() ?? './data/history-library'; if (!value) throw new Error('HISTORY_LIBRARY_PATH must not be empty'); Buffer.from(require('node:path').resolve(value)).toString('base64');"
-    $encodedLibraryPath = Invoke-Step $NodeExe @('-p', $libraryPathExpression)
-    $libraryDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedLibraryPath))
+    $envExpression = @'
+const env = require('node:util').parseEnv(require('node:fs').readFileSync('.env', 'utf8'));
+const libraryPath = env.HISTORY_LIBRARY_PATH?.trim() ?? './data/history-library';
+if (!libraryPath) throw new Error('HISTORY_LIBRARY_PATH must not be empty');
+JSON.stringify({
+    encodedLibraryPath: Buffer.from(require('node:path').resolve(libraryPath)).toString('base64'),
+    historyBriefEnabled: Boolean(env.HISTORY_BRIEF_FEISHU_APP_ID?.trim() && env.HISTORY_BRIEF_FEISHU_APP_SECRET?.trim())
+});
+'@
+    $deployConfig = Invoke-Step $NodeExe @('-p', $envExpression) | ConvertFrom-Json
+    $libraryDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($deployConfig.encodedLibraryPath))
+    $requiredBots = @('history', 'english')
+    if ($deployConfig.historyBriefEnabled) { $requiredBots += 'history-brief' }
     $LogDir = Join-Path $RepoDir 'logs'
     $BackupDir = Join-Path $RepoDir 'backups'
     [void][IO.Directory]::CreateDirectory($LogDir)
@@ -302,9 +312,10 @@ try {
         if ($service.Status -eq 'Stopped') { throw "$ServiceName stopped during startup." }
         $lines = ((Read-StartupLog $stdout) + "`n" + (Read-StartupLog $stderr)) -split "`n"
         $ready = @($lines -cmatch '"ws client ready"')
-        if (($ready -cmatch '"botId":"history"') -and ($ready -cmatch '"botId":"english"') -and $service.Status -eq 'Running') { break }
+        $pendingBots = @($requiredBots | Where-Object { -not ($ready -cmatch ('"botId":"{0}"' -f $_)) })
+        if ($pendingBots.Count -eq 0 -and $service.Status -eq 'Running') { break }
         $remaining = 25000 - $clock.ElapsedMilliseconds
-        if ($remaining -le 0) { throw "Timed out waiting for history and english WebSocket readiness." }
+        if ($remaining -le 0) { throw "Timed out waiting for WebSocket readiness ($($requiredBots -join ', '))." }
         Start-Sleep -Milliseconds ([Math]::Min(1000, $remaining))
     } while ($true)
 } finally {

@@ -1,7 +1,7 @@
 # 环境配置、飞书应用搭建与运维指南
 
 > **文档版本**：v1.2
-> **状态** · 双 Bot 运行配置、历史离线导入与 Windows 部署。真机验收流程见 [M6](../PLAN.md#m6--装配与真机验收)。
+> **状态** · 飞书 Bot 配置、可选历史 3 分钟、历史离线导入与 Windows 部署。真机验收流程见 [M6](../PLAN.md#m6--装配与真机验收)。
 
 ---
 
@@ -20,13 +20,15 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 
 ---
 
-## 2. 飞书开放平台双 Bot 配置清单
+## 2. 飞书开放平台配置清单
 
-在 [飞书开放平台](https://open.feishu.cn/app) 分别创建 **2 个企业自建应用**（无需公网服务器，全程采用**长连接模式**）：
+在飞书开放平台为启用的 Bot 分别创建企业自建应用。每个应用使用长连接模式。 [飞书开放平台](https://open.feishu.cn/app)
+
 - 应用 1：**历史随身听**（对应 `HISTORY_FEISHU_*`）
 - 应用 2：**英语陪练**（对应 `ENGLISH_FEISHU_*`）
+- 应用 3（可选）：**历史 3 分钟**（`history-brief`，对应 `HISTORY_BRIEF_FEISHU_*`）
 
-两个应用的配置步骤**完全一致**，请逐项核对：
+为每个启用的应用执行以下步骤。
 
 ### 2.1 开启机器人能力
 1. 进入应用后台 → **添加应用能力** → 添加 **机器人**。
@@ -49,7 +51,7 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 
 ### 2.4 飞书机器人自定义菜单配置清单
 
-分别进入两个自建应用的「应用能力 → 机器人 → 自定义菜单」，启用单聊悬浮菜单。可点击执行的菜单项均选「发送文字消息」。飞书会将菜单名称直接发到单聊，两个 Bot 均按下表处理。
+分别进入自建应用的「应用能力 → 机器人 → 自定义菜单」，启用单聊悬浮菜单。可点击执行的菜单项均选「发送文字消息」。飞书会将菜单名称直接发到单聊，Bot 按下表处理。
 
 | 一级菜单名称 | 子菜单名称 | 对应命令 |
 |---|---|---|
@@ -57,16 +59,17 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 | 课程操作 | 提交批改 | `/submit` |
 | 课程操作 | 跳过本集 | `/skip` |
 | 课程操作 | 切换专题 | `/topic` |
-| 课程操作 | 课程目录（仅历史 Bot） | `/catalog` |
+| 课程操作 | 课程目录（仅历史随身听） | `/catalog` |
 | 课程操作 | 学习进度 | `/stats` |
 | 设置与帮助 | 学习设置 | `/settings` |
 | 设置与帮助 | 使用帮助 | `/help` |
 
-历史 Bot 的「切换专题」和「课程目录」打开同一张目录卡。「看目录」查看分集与当前卷进度，「返回书目」回到原书目页，「学习本卷」换卷。英语 Bot 的「切换专题」仍提示发送 `/topic <主题>`。历史 Bot 的设置卡显示推送时间，英语 Bot 另显示 L1–L4。保存菜单后按下一节发布新版本，发布生效后在对应机器人的单聊里检查。
+历史随身听的「切换专题」和「课程目录」打开同一张目录卡。「看目录」查看分集与当前卷进度，「返回书目」回到原书目页，「学习本卷」换卷。英语陪练和历史 3 分钟的「切换专题」均提示发送 `/topic <主题>`。各 Bot 的设置卡显示推送时间，英语陪练另显示 L1–L4。保存菜单后按下一节发布新版本，发布生效后在对应机器人的单聊里检查。
 
 ### 2.5 版本管理与发布
 1. 创建版本（如 `1.0.0`），设置可用范围为自己（或目标测试范围）。
-2. 提交发布并审批通过后，在飞书搜索框找到两个机器人发起单聊。发送 `/start` 自动完成 `chat_id` 绑定。历史 Bot 需要有卷目可选，空库时会回复导入提示。
+2. 提交发布并审批通过后，在飞书搜索框找到对应机器人发起单聊。发送 `/start` 自动完成 `chat_id` 绑定。历史随身听空库时会回复导入提示。
+3. 历史 3 分钟启用后，在独立单聊发送 `/start` 生成默认「安史之乱」大纲，再发送 `/now` 验证音频卡、三问和原文。另可用 `/topic <主题>` 建立自选历史专题。
 
 ---
 
@@ -74,7 +77,7 @@ Node.js 22/24 的标准发行版随附 Corepack，Node.js 25 起不再随附。�
 
 | 服务 | 用途 | 申请与关键配置提示 |
 |---|---|---|
-| **DeepSeek 开放平台** | 英语大纲、每日剧本、文字批改和问答。历史离线导入提取要点、三问和知识卡，运行时负责文字批改和基于原稿的问答。 | 获取 `API Key`。Base URL 为 `https://api.deepseek.com`，默认 `deepseek-flash`。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
+| **DeepSeek 开放平台** | 英语陪练与历史 3 分钟的大纲和剧本生成、各 Bot 的文字批改和问答，以及历史离线导入时提取要点、三问和知识卡。 | 获取 `API Key`。Base URL 为 `https://api.deepseek.com`，默认 `deepseek-flash`。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
 | **阿里云百炼（DashScope）** | `Qwen-Omni` 原生音频直听批改（英语纠音 + 历史语音复盘） | 开通对应地域（如北京）API Key；**Base URL 必须与 API Key 所属地域一致**（如 `https://dashscope.aliyuncs.com/compatible-mode/v1` 或带 WorkspaceId 的地域兼容域名）；使用支持多段音频的 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。 |
 | **火山引擎豆包语音合成 2.0** | 中文说书与英文自然音色合成（V3 HTTP Chunked） | 在新版豆包语音控制台开通语音合成 2.0，从 API Key 管理获取密钥，从音色库选择与 `seed-tts-2.0` 资源匹配的中英文音色。 [火山引擎接口参考](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh) |
 
@@ -102,6 +105,10 @@ HISTORY_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ENGLISH_FEISHU_APP_ID=cli_yyyyyyyyyyyyyyyy
 ENGLISH_FEISHU_APP_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 
+# === 可选飞书 Bot #3：历史 3 分钟 ===
+# HISTORY_BRIEF_FEISHU_APP_ID=cli_zzzzzzzzzzzzzzzz
+# HISTORY_BRIEF_FEISHU_APP_SECRET=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+
 # === 文本大模型（DeepSeek，OpenAI 兼容 json_object 协议）===
 LLM_BASE_URL=https://api.deepseek.com
 LLM_API_KEY=sk-xxxxxxxxxxxxxxxx
@@ -117,11 +124,14 @@ VOLC_TTS_API_KEY=xxxxxxxxxxxxxxxx
 VOLC_TTS_RESOURCE_ID=seed-tts-2.0
 HISTORY_TTS_VOICE=zh_male_m191_uranus_bigtts
 ENGLISH_TTS_VOICE=en_female_dacey_uranus_bigtts
+# HISTORY_BRIEF_TTS_VOICE=zh_male_m191_uranus_bigtts
 ```
 
 > CRON_PUSH 提供默认上海时间。进程就绪后及运行期每分钟逐人巡检；每位用户可发 `/time 07:30` 修改时间，发 `/time off` 暂停，或打开 `/settings` 点选。请将含密钥的真实 `.env` 保留在本机，按 `.gitignore` 排除。
 
 `HISTORY_LIBRARY_PATH` 接受绝对路径或相对仓库根目录的路径，默认 `./data/history-library`。启动时读取顶层的小写 `.json` 文件，空库只记录 WARN。已存在的文件若校验失败，修复日志所指的卷目和字段后再启动。
+
+`HISTORY_BRIEF_FEISHU_APP_ID` 和 `HISTORY_BRIEF_FEISHU_APP_SECRET` 同时填写才启用历史 3 分钟。两项都留空时跳过启动，仅填一项时启动校验会指出缺失的变量。可选的 `HISTORY_BRIEF_TTS_VOICE` 留空时继承 `HISTORY_TTS_VOICE`。在 Windows 上将第三个应用的两项凭证填写在远端仓库的 `.env`，以便部署脚本检查连接。启用该 Bot 复用已有数据库和表结构。
 
 ---
 
@@ -170,7 +180,7 @@ pnpm db:studio
    pnpm history:import --input data/history-source/volume-01.epub --id volume-01 --title '卷一'
    ```
 
-4. 按 §6.3 配好 SSH 和 Windows 服务。若服务器仍使用旧版部署脚本，先用 `pnpm deploy:win` 部署包含 `-HistoryLibraryArchive` 的已提交版本。此时即可验证双 Bot 就绪，未放书时历史以上述空库模式运行。准备好完整书库后再执行同步。Windows 端同步需要 PATH 上的 `tar`。
+4. 按 §6.3 配好 SSH 和 Windows 服务。若服务器仍使用旧版部署脚本，先用 `pnpm deploy:win` 部署包含 `-HistoryLibraryArchive` 的已提交版本。此时即可验证已配置的 Bot 就绪，未放书时历史随身听以空库模式运行。准备好完整书库后再执行同步。Windows 端同步需要 PATH 上的 `tar`。
 
    ```bash
    pnpm deploy:win --sync-history-library
@@ -180,7 +190,7 @@ pnpm db:studio
 
    源目录依次取显式参数、进程环境变量、仓库根目录 `.env`、默认值 `./data/history-library`。代码照常走 Git bundle，书库使用单独的 SCP 归档。Windows 目标以远端仓库 `.env` 中的 `HISTORY_LIBRARY_PATH` 为准，未配置时用 `data\history-library`。有绝对路径时确保部署账户可写、服务账户可读，服务进程环境中避免配置不同的同名路径。
 
-   同步按完整目录替换目标顶层的 `.json` 文件，保留其他文件和子目录。启动前终端应显示 `检测到 N 份历史分集库文件`，随后由 Node 严格校验书库并启动。双 Bot 就绪后，在历史单聊发 `/catalog` 核对卷目和分集。已建轨使用原有快照。如需用更新后的分集重建当前卷，发送 `/topic <卷名>`。只部署代码时直接运行 `pnpm deploy:win`。
+   同步按完整目录替换目标顶层的 `.json` 文件，保留其他文件和子目录。启动前终端应显示 `检测到 N 份历史分集库文件`，随后由 Node 严格校验书库并启动。服务就绪后，在历史随身听单聊发 `/catalog` 核对卷目和分集。已建轨使用原有快照。如需用更新后的分集重建当前卷，发送 `/topic <卷名>`。只部署代码时直接运行 `pnpm deploy:win`。
 
 ---
 
@@ -249,7 +259,7 @@ DEPLOY_BRANCH='main'
 
 每次只运行一次部署。脚本先安装锁定依赖、构建并检查 `dist\main.js`，成功后才请求停服。NSSM 给 Node 18 秒处理控制台停止信号。服务停止后，脚本将 `data\*.db` 与残留的 WAL、SHM 文件备份到 `backups\yyyyMMdd-HHmmss\`，默认按修改时间保留最近 7 份。在 Windows 本机运行脚本时可用 `-BackupKeep` 指定保留份数。使用自定义数据库目录时另按 6.2 节备份。
 
-启动后，脚本最多等待 25 秒，分别在本次新增日志中确认两个 Bot 的 `ws client ready`。终端显示 `Deploy succeeded` 表示两者均已就绪。若停服后的备份或配置步骤失败，服务可能仍处于停止状态；修复报错后用相同模式重跑。启动失败时检查终端的本次日志，以及服务器上的 `logs\stdout.log` 和 `logs\stderr.log`。两份日志均启用 10 MiB 在线轮转。
+启动后，脚本最多等待 25 秒，在本次新增日志中确认 `history` 和 `english` 的 `ws client ready`。远端仓库 `.env` 同时填有两项历史 3 分钟的凭证时，还会检查 `history-brief`。所需连接均就绪后终端显示 `Deploy succeeded`。若停服后的备份或配置步骤失败，服务可能仍处于停止状态；修复报错后用相同模式重跑。启动失败时检查终端的本次日志，以及服务器上的 `logs\stdout.log` 和 `logs\stderr.log`。两份日志均启用 10 MiB 在线轮转。
 
 ---
 

@@ -1,10 +1,12 @@
 # 顶层架构设计
 
-两个飞书 Bot 和调度任务运行在同一 Node.js 进程。外部 I/O 由平台适配器承接，SQLite WAL 持久化学习状态。
+已启用的飞书 Bot 和调度任务运行在同一 Node.js 进程。外部 I/O 由平台适配器承接，SQLite WAL 持久化学习状态。
 
 ## 1. 装配与运行边界
 
-`src/main.ts` 通过配置读取 `HISTORY_LIBRARY_PATH`，按文件名排序读取目录顶层的 `.json` 文件。`loadHistoryLibraryFromEntries` 纯函数校验文件内容，`main.ts` 将结果注入历史插件，再装配数据库和平台服务，注册两种学科并启动各自的 `WSClient`。目录不存在或没有 `.json` 文件时记录 WARN，仍注册双 Bot。已有文件校验失败时，进程在打开数据库前退出。飞书应用各自持有凭证和聊天资源，学习记录按 `(bot_id, open_id)` 隔离。
+`src/main.ts` 通过配置读取 `HISTORY_LIBRARY_PATH`，按文件名排序读取目录顶层的 `.json` 文件，由 `loadHistoryLibraryFromEntries` 校验并注入历史随身听。空库时记录 WARN 并继续装配，已有文件校验失败时在打开数据库前退出。
+
+单个 `PlatformRuntime` 持有数据库和平台服务，注册历史随身听（`history`）、英语陪练（`english`），以及填齐独立飞书凭证时的历史 3 分钟（`history-brief`）。各插件启动自己的 `WSClient`，学习轨道、剧集进度和 FSRS 以现有的 `bot_id` 隔离，用户数据进一步按 `open_id` 区分。启用第三个 Bot 复用现有 SQLite 表结构。
 
 ```mermaid
 flowchart TB
@@ -12,6 +14,7 @@ flowchart TB
     subgraph L3["Layer 3 · 独立 Bot 插件"]
         History["历史策略与插件装配"]
         English["英语策略与插件装配"]
+        HistoryBrief["历史 3 分钟策略与插件装配（可选）"]
     end
     subgraph L2["Layer 2 · 学习能力包"]
         Learn["学习引擎 · 仓储 · 学习卡片 · FSRS"]
@@ -24,9 +27,11 @@ flowchart TB
     end
     Main --> History
     Main --> English
+    Main --> HistoryBrief
     Main --> Runtime
     History --> Learn
     English --> Learn
+    HistoryBrief --> Learn
     Learn --> Runtime
     Learn --> AI
     Learn --> DB
@@ -56,8 +61,9 @@ flowchart TB
 | `capabilities/learning/` | 编排状态机、绑定归属、命令、批改与补跑，维护仓储、FSRS 和学习卡片。 |
 | `bots/history/` | 校验分集库、选择卷目、装配待播原稿与复盘题，提供历史批改和问答。 |
 | `bots/english/` | 提供英语大纲与短文生成、复盘和问答契约，以及音色和升降级算法。 |
+| `bots/history-brief/` | 提供历史因果大纲、短课剧本、复盘和自由追问契约。 |
 
-`LearningStrategy` 以 `contentMode` 区分内容来源。英语使用 `generated`，建轨时生成大纲，投递时生成剧本与练习。历史使用 `library`，选卷时把该卷的原稿、要点、三问及新卡随 `planned` 剧集存为 SQLite 快照，投递时读取快照。分集库重新加载后，新选卷使用更新后的内容，已建轨继续使用其快照。
+`LearningStrategy` 以 `contentMode` 区分内容来源。英语陪练和历史 3 分钟使用 `generated`，建轨时生成大纲，投递时生成剧本与练习。历史随身听使用 `library`，选卷时把该卷的原稿、要点、三问及新卡随 `planned` 剧集存为 SQLite 快照，投递时读取快照。分集库重新加载后，新选卷使用更新后的内容，已建轨继续使用其快照。
 
 ## 4. 状态机与时序
 
@@ -65,7 +71,7 @@ flowchart TB
 
 ```mermaid
 stateDiagram-v2
-    [*] --> planned: 建轨写入英语大纲或历史分集快照
+    [*] --> planned: 建轨写入生成的大纲或历史分集快照
     planned --> ready: 装配剧集并上传 OPUS
     ready --> pushed: 音频卡发送成功
     ready --> planned: 英语切档后重置尚未发出的剧集
@@ -103,7 +109,7 @@ sequenceDiagram
     else 有 ready 或 planned 剧集
         opt 无 ready 且有 planned
             Engine->>DB: 查询到期卡及最近已完成复盘的补讲
-            alt generated · 英语
+            alt generated · 英语陪练 / 历史 3 分钟
                 Engine->>DB: 查询大纲和前两集摘要
                 Engine->>AI: 生成结构化剧本
             else library · 历史
@@ -160,5 +166,5 @@ sequenceDiagram
 
 - Node.js、TypeScript 和飞书官方 SDK 承载长连接。V1 用户操作由单聊、命令与卡片提供。
 - SQLite WAL 与 Drizzle 支持本地事务、统一迁移与 Studio 查库。运行态日志使用 `pino`。
-- DeepSeek 用于英语内容生成、双 Bot 文字批改与问答，以及历史离线导入时的学习资料提取。百炼负责双 Bot 听音批改，火山豆包合成音频，FFmpeg 负责拼接与转码。
+- DeepSeek 用于英语陪练与历史 3 分钟的内容生成、各 Bot 的文字批改与问答，以及历史离线导入时的学习资料提取。百炼负责听音批改，火山豆包合成音频，FFmpeg 负责拼接与转码。
 - 新学习 Bot 提供自己的 `LearningStrategy` 并在装配入口注册。非学习 Bot 可直接实现 `FeishuBotPlugin`。

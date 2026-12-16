@@ -11,6 +11,7 @@ const databaseSchema = z.object({
 });
 
 const nonBlank = z.string().trim().min(1);
+const optionalNonBlank = z.string().trim().optional().transform((value) => value || undefined);
 const httpUrl = z.url({ protocol: /^https?$/ });
 const dailyCron = z.string().regex(
   /^[0-5]?\d[ \t]+(?:[01]?\d|2[0-3])[ \t]+\*[ \t]+\*[ \t]+\*$/,
@@ -25,6 +26,8 @@ const appSchema = databaseSchema.extend({
   HISTORY_FEISHU_APP_SECRET: nonBlank,
   ENGLISH_FEISHU_APP_ID: nonBlank,
   ENGLISH_FEISHU_APP_SECRET: nonBlank,
+  HISTORY_BRIEF_FEISHU_APP_ID: optionalNonBlank,
+  HISTORY_BRIEF_FEISHU_APP_SECRET: optionalNonBlank,
   LLM_BASE_URL: httpUrl.default("https://api.deepseek.com"),
   LLM_API_KEY: nonBlank,
   LLM_MODEL: nonBlank.default("deepseek-flash"),
@@ -35,6 +38,11 @@ const appSchema = databaseSchema.extend({
   VOLC_TTS_RESOURCE_ID: nonBlank.default("seed-tts-2.0"),
   HISTORY_TTS_VOICE: nonBlank.default("zh_male_m191_uranus_bigtts"),
   ENGLISH_TTS_VOICE: nonBlank.default("en_female_dacey_uranus_bigtts"),
+  HISTORY_BRIEF_TTS_VOICE: optionalNonBlank,
+}).superRefine(({ HISTORY_BRIEF_FEISHU_APP_ID: appId, HISTORY_BRIEF_FEISHU_APP_SECRET: appSecret }, ctx) => {
+  if ((appId === undefined) === (appSecret === undefined)) return;
+  const missing = appId === undefined ? "HISTORY_BRIEF_FEISHU_APP_ID" : "HISTORY_BRIEF_FEISHU_APP_SECRET";
+  ctx.addIssue({ code: "custom", path: [missing], message: `${missing} must be set with the other history-brief credential` });
 });
 
 function readEnv(): NodeJS.ProcessEnv {
@@ -48,6 +56,7 @@ export function loadDbConfig(env: NodeJS.ProcessEnv = readEnv()) {
 
 export function loadConfig(env: NodeJS.ProcessEnv = readEnv()) {
   const app = appSchema.parse(env);
+  const { HISTORY_BRIEF_FEISHU_APP_ID: briefAppId, HISTORY_BRIEF_FEISHU_APP_SECRET: briefAppSecret } = app;
   return {
     dbPath: app.DATABASE_PATH,
     nodeEnv: app.NODE_ENV,
@@ -64,6 +73,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = readEnv()) {
         appId: app.ENGLISH_FEISHU_APP_ID,
         appSecret: app.ENGLISH_FEISHU_APP_SECRET,
         voiceType: app.ENGLISH_TTS_VOICE,
+      },
+      historyBrief: briefAppId === undefined || briefAppSecret === undefined ? undefined : {
+        appId: briefAppId,
+        appSecret: briefAppSecret,
+        voiceType: app.HISTORY_BRIEF_TTS_VOICE ?? app.HISTORY_TTS_VOICE,
       },
     },
     llm: { baseURL: app.LLM_BASE_URL, apiKey: app.LLM_API_KEY, model: app.LLM_MODEL },

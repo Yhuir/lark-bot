@@ -44,6 +44,38 @@ test("uses the Volcengine 2.0 resource and speaker defaults and validates creden
   assert.throws(() => loadConfig({ ...requiredEnv, VOLC_TTS_RESOURCE_ID: "  " }), /VOLC_TTS_RESOURCE_ID/);
 });
 
+test("keeps history-brief disabled when its Feishu credentials are unset or blank", () => {
+  assert.equal(loadConfig(requiredEnv).bots.historyBrief, undefined);
+  assert.equal(loadConfig({
+    ...requiredEnv, HISTORY_BRIEF_FEISHU_APP_ID: "", HISTORY_BRIEF_FEISHU_APP_SECRET: " \t ",
+    HISTORY_BRIEF_TTS_VOICE: "unused-voice",
+  }).bots.historyBrief, undefined);
+});
+
+test("enables history-brief with both Feishu credentials and inherits or overrides the history voice", () => {
+  const env = {
+    ...requiredEnv, HISTORY_BRIEF_FEISHU_APP_ID: " cli_brief ", HISTORY_BRIEF_FEISHU_APP_SECRET: " brief-secret ",
+  };
+  assert.deepEqual(loadConfig(env).bots.historyBrief, {
+    appId: "cli_brief", appSecret: "brief-secret", voiceType: loadConfig(requiredEnv).bots.history.voiceType,
+  });
+  assert.equal(loadConfig({
+    ...env, HISTORY_TTS_VOICE: "history-custom", HISTORY_BRIEF_TTS_VOICE: "  ",
+  }).bots.historyBrief?.voiceType, "history-custom");
+  assert.equal(loadConfig({
+    ...env, HISTORY_TTS_VOICE: "history-custom", HISTORY_BRIEF_TTS_VOICE: " brief-custom ",
+  }).bots.historyBrief?.voiceType, "brief-custom");
+});
+
+test("reports the missing variable when only one history-brief credential is set", () => {
+  assert.throws(() => loadConfig({
+    ...requiredEnv, HISTORY_BRIEF_FEISHU_APP_ID: "cli_brief", HISTORY_BRIEF_FEISHU_APP_SECRET: " ",
+  }), /HISTORY_BRIEF_FEISHU_APP_SECRET/);
+  assert.throws(() => loadConfig({
+    ...requiredEnv, HISTORY_BRIEF_FEISHU_APP_SECRET: "brief-secret",
+  }), /HISTORY_BRIEF_FEISHU_APP_ID/);
+});
+
 test("allows only a single daily cron at a concrete minute and hour", () => {
   assert.equal(loadConfig(requiredEnv).cronPush, "0 8 * * *");
   for (const cron of ["0 0 * * *", "59 23 * * *"]) {
