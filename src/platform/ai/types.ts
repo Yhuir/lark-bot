@@ -4,6 +4,7 @@ export interface PromptSpec {
   readonly system: string;
   readonly user: string;
   readonly temperature?: number;
+  readonly correctionHint?: string;
 }
 
 export interface VoiceConfig {

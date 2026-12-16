@@ -15,6 +15,7 @@ import {
   type LearningEpisode, type LearningFsrsCard, type LearningTrack,
 } from "../../src/capabilities/learning/schema.js";
 import { withTempWorkDir } from "../../src/platform/ai/audio.js";
+import { createAiClient } from "../../src/platform/ai/llm.js";
 import type { AiClient, PromptSpec } from "../../src/platform/ai/types.js";
 import { openDb, runMigrations } from "../../src/platform/db.js";
 import type { PlatformContext } from "../../src/platform/plugin.js";
@@ -124,6 +125,39 @@ test("history-brief episode enforces script length, three nonblank questions, an
     { newKnowledgeItems: [{ ...card, reference: " " }] }, { title: " " }, { displayTranscript: " " }, { summary: " " },
   ]) {
     assert.throws(() => historyBriefEpisodeSchema.parse({ ...payload, ...invalid }), z.ZodError);
+  }
+});
+
+test("history-brief corrects a short script and missing knowledge fields together, then joins the narration", async () => {
+  const prompt = strategy.buildEpisodePrompt({
+    track, episode, isLastEpisodeInTrack: false, previousOutlineFocus: "先入关",
+    recentSummaries: [], dueCards: [], previousRemediationNote: null,
+  });
+  const payload = episodePayload(2);
+  const paragraphs = Array.from({ length: 10 }, (_, i) => `第${i + 1}段${"事".repeat(90)}`);
+  const broken = { ...payload, scriptText: "事".repeat(699), newKnowledgeItems: [{}] };
+  const model = { baseURL: "https://model.test", apiKey: "test", model: "test" };
+  const requests: { messages: { content: string }[] }[] = [];
+  const ai = createAiClient({ llm: model, omni: model, volcTts: { apiKey: "test", resourceId: "test" } }, {
+    fetch: async (input, init) => {
+      requests.push(await new Request(input, init).json() as typeof requests[number]);
+      const data = requests.length === 1 ? broken : { ...payload, scriptText: paragraphs };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(data) } }] });
+    },
+  });
+  const result = await ai.generateStructured(prompt, strategy.episodeSchema);
+  assert.deepEqual(result, { ...payload, scriptText: paragraphs.join("\n") });
+  assert.equal(requests.length, 2);
+  assert.match(requests[0]!.messages[0]!.content, /"scriptText".*"minItems":10/);
+  const correction = requests[1]!.messages[3]!.content;
+  assert.match(correction, /699 字符/);
+  assert.match(correction, /newKnowledgeItems[\s\S]*"key"[\s\S]*"prompt"[\s\S]*"reference"/);
+  assert.ok(correction.includes(prompt.correctionHint!));
+  for (const scriptText of [
+    paragraphs.slice(1), [...paragraphs, "多余"], [" ", ...paragraphs.slice(1)],
+    Array(10).fill("短"), Array(10).fill("长".repeat(141)),
+  ]) {
+    assert.throws(() => historyBriefEpisodeSchema.parse({ ...payload, scriptText }), z.ZodError);
   }
 });
 

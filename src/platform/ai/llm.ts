@@ -24,7 +24,7 @@ interface AiClientOptions {
 }
 
 function structuredSystemPrompt<T>(prompt: PromptSpec, schema: z.ZodType<T>): string {
-  return `${prompt.system}\n\nReturn a single top-level json object matching this JSON Schema:\n${JSON.stringify(z.toJSONSchema(schema))}`;
+  return `${prompt.system}\n\nReturn a single top-level json object matching this JSON Schema:\n${JSON.stringify(z.toJSONSchema(schema, { io: "input" }))}`;
 }
 
 function parseStructuredOutput<T>(output: string, schema: z.ZodType<T>): T {
@@ -36,6 +36,7 @@ async function generateWithCorrection<T>(
   messages: OpenAI.ChatCompletionMessageParam[],
   schema: z.ZodType<T>,
   generate: (messages: OpenAI.ChatCompletionMessageParam[]) => Promise<string>,
+  correctionHint?: string,
 ): Promise<T> {
   const output = await generate(messages);
   let validationError: string;
@@ -43,7 +44,7 @@ async function generateWithCorrection<T>(
     return parseStructuredOutput(output, schema);
   } catch (error) {
     if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
-    validationError = error.message;
+    validationError = correctionHint ? `${error.message}\n${correctionHint}` : error.message;
   }
 
   const corrected = await generate([
@@ -90,7 +91,7 @@ export function createAiClient(config: AiConfig, options: AiClientOptions = {}):
         response_format: { type: "json_object" },
         max_tokens: 4096,
         ...(prompt.temperature === undefined ? {} : { temperature: prompt.temperature }),
-      }));
+      }), prompt.correctionHint);
     },
 
     async evaluateAudio<T>(prompt: PromptSpec, parts: readonly AudioReviewPart[], schema: z.ZodType<T>) {
@@ -124,7 +125,7 @@ export function createAiClient(config: AiConfig, options: AiClientOptions = {}):
           if (text) output += text;
         }
         return output;
-      });
+      }, prompt.correctionHint);
     },
   };
 }

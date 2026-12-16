@@ -235,7 +235,7 @@ function assertSchemaPrompt(message: OpenAI.ChatCompletionMessageParam | undefin
   assert.ok(typeof message.content === "string");
   assert.ok(message.content.startsWith(prompt.system));
   assert.match(message.content, /single top-level json object/u);
-  assert.ok(message.content.includes(JSON.stringify(z.toJSONSchema(scoreSchema))));
+  assert.ok(message.content.includes(JSON.stringify(z.toJSONSchema(scoreSchema, { io: "input" }))));
 }
 
 test("DeepSeek structured requests use json_object and retry once with the original fenced output and syntax error", async () => {

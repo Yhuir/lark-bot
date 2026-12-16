@@ -14,9 +14,17 @@ export const historyBriefOutlineSchema = z.object({
   ),
 });
 
+export const scriptParagraphCount = 10;
+
+const script = z.string().trim().min(700, {
+  error: ({ input }) => `scriptText 正文只有 ${String(input).length} 字符，至少需要 700 字符。请扩写各段至全文约 1000 字。`,
+}).max(1400);
+
 export const historyBriefEpisodeSchema = z.object({
   title: nonBlank,
-  scriptText: nonBlank.min(700).max(1400),
+  scriptText: z.union([z.array(nonBlank).length(scriptParagraphCount), z.string()])
+    .transform((text) => typeof text === "string" ? text : text.join("\n"))
+    .pipe(script),
   displayTranscript: nonBlank,
   summary: nonBlank,
   questions: z.tuple([nonBlank, nonBlank, nonBlank]),

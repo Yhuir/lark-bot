@@ -209,6 +209,7 @@ export interface PromptSpec {
   readonly system: string;
   readonly user: string;
   readonly temperature?: number;
+  readonly correctionHint?: string;  // 仅首次输出不合格时附在校验错误后
 }
 
 export interface VoiceConfig {
@@ -639,7 +640,7 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 
 两个 `openai` 客户端使用注入的 Base URL、密钥与模型，设置 `timeout: 120_000`、`maxRetries: 1`。HTTP 传输重试与下述输出修正次数各自独立。
 
-- **DeepSeek**。默认 `deepseek-flash`。Chat Completions 的结构化请求用 `response_format: { type: 'json_object' }`、`max_tokens: 4096`，显式关闭思考模式（`thinking: { type: 'disabled' }`）。System Prompt 包含 `json`，用 `z.toJSONSchema(schema)` 注入输出形状并要求顶层单一对象。生成的大纲响应形如 `{ "items": [...] }`，引擎读取 `items` 后写库。自由问答用 `generateText`。历史离线导入另用同一 JSON 对象协议提取学习资料，客户端 `maxRetries: 0`，允许一次输出修正。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
+- **DeepSeek**。默认 `deepseek-flash`。Chat Completions 的结构化请求用 `response_format: { type: 'json_object' }`、`max_tokens: 4096`，显式关闭思考模式（`thinking: { type: 'disabled' }`）。System Prompt 包含 `json`，用 `z.toJSONSchema(schema, { io: "input" })` 指定模型返回的原始 JSON 形状并要求顶层单一对象。生成的大纲响应形如 `{ "items": [...] }`，引擎读取 `items` 后写库。自由问答用 `generateText`。历史离线导入另用同一 JSON 对象协议提取学习资料，客户端 `maxRetries: 0`，允许一次输出修正。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
 - **Qwen-Omni**。使用支持多段音频与文本组合的模型，例如 `qwen3.5-omni-flash` 或 `qwen3.8-omni-flash`。本项目固定 `stream: true` 和 `modalities: ['text']`，同一条 user 消息中按 `created_at ASC, id ASC` 交错放入 `{ type: 'text', text }` 与 `{ type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,...', format: 'wav' } }`。批改指令及 JSON Schema 随 Prompt 传入，拼接流式 `delta.content` 形成输出，忽略无内容增量。 [百炼 Qwen-Omni](https://www.alibabacloud.com/help/zh/model-studio/qwen-omni)
 - **模型输出边界**。在 `llm.ts` 去掉可选首尾 JSON 代码围栏后执行 `schema.parse(JSON.parse(cleaned))`。仅在首次 JSON 解析或 Zod 校验失败时附上原始输出与实际解析/校验错误，做一次修正。重试保留原输入（包括音频部件）且失败直接上抛。模型 Schema 保持可转为 JSON Schema，依赖业务上下文的判定留在相应业务流程。
 
@@ -659,7 +660,7 @@ const LearningCardActionSchema = z.discriminatedUnion('action', [
 | 契约 | 历史随身听 | 英语陪练 | 历史 3 分钟 |
 |---|---|---|---|
 | 建轨 | 按库内卷目写入 `planned` 快照 | `{ items }` 含 10–15 集，`orderIndex` 从 1 连续递增，场景递进 | `{ items }` 含 10–20 集，`orderIndex` 从 1 连续递增，聚焦事件与前置因果 |
-| 剧本 | 原稿用于播报，卡片展示离线提取的要点。有补讲时仅在播报与卡片开头加说明。 | 英文朗读稿按档位控制词数、语速与词块数，复用薄弱词块。`displayTranscript` 提供原文、按档位匹配的中文释义或要点及核心词块。 | `scriptText` 目标 800～1200 字，Schema 接受 700～1400 字符。`displayTranscript` 直接展示原文或要点。 |
+| 剧本 | 原稿用于播报，卡片展示离线提取的要点。有补讲时仅在播报与卡片开头加说明。 | 英文朗读稿按档位控制词数、语速与词块数，复用薄弱词块。`displayTranscript` 提供原文、按档位匹配的中文释义或要点及核心词块。 | `scriptText` 目标 800～1200 字。请求 10 段非空文字，按顺序用换行合为一篇，也接受原有整篇字符串。合成后的正文须为 700～1400 字符，过短时反馈实测长度。`displayTranscript` 直接展示原文或要点。 |
 | 三问 | 定稿 Q1 复述因果、Q2 追问决策。有到期 `lib:` 卡时 Q3 使用其原题，否则沿用定稿 `defaultQ3`。 | 英文复述、今日词块造句、到期旧卡抽查。无卡时 Step 3 用本集第 3 个核心词块造句。 | Q1 复述主线，Q2 追问决策，Q3 依次选用到期卡、上一集事件或首集反事实。 |
 | 新卡与补讲 | 1–2 张定稿知识卡。关键遗漏或偏差用 `needsRemediation` 和 ≤100 字 `remediationNote`。 | 3–5 张核心词块卡（按档位）。典型高频病句可生成 0–2 张额外卡。 | 1–2 张因果知识卡，≤100 字的补讲说明供模型揉入下一集开篇 2–3 句。 |
 
